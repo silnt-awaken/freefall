@@ -25,6 +25,7 @@ help:
 	@echo "make ci          the merge gate: lint, schema, tests with coverage, Rust, Swift, security (what CI runs)"
 	@echo "make fmt         format Python (ruff) and Rust (cargo fmt), and apply safe lint fixes"
 	@echo "make clean       remove .venv and build output"
+	@echo "make playtest PROFILE=game.toml [MINUTES=30]  unattended bot playtest in the iOS Simulator (playtest/)"
 
 app:
 	FREEFALL_SIGNING=stable scripts/install.sh
@@ -307,3 +308,33 @@ bench-speed: venv
 bench-report: venv
 	$(PY) scripts/bench_report.py
 
+
+# Unattended bot playtester (playtest/): plays a game in the iOS Simulator with a Freefall planner.
+# PROFILE is a game's own playtest profile (a .toml in the game's repo); MINUTES how long to play.
+PROFILE ?=
+MINUTES ?= 30
+PT_ENV := PYTHONPATH=playtest
+.PHONY: playtest-setup playtest-doctor playtest playtest-report playtest-test playtest-verify playtest-serve
+playtest-setup: $(PY)
+	@command -v idb_companion >/dev/null || brew install facebook/fb/idb-companion
+	@command -v ios_webkit_debug_proxy >/dev/null || brew install ios-webkit-debug-proxy
+	@test -x playtest/.venv/bin/idb || (uv venv -q --python 3.12 playtest/.venv && uv pip install -q --python playtest/.venv/bin/python fb-idb)
+	@echo "playtest: idb, idb_companion and ios_webkit_debug_proxy are ready"
+playtest-doctor: $(PY)
+	@test -n "$(PROFILE)" || (echo "usage: make playtest-doctor PROFILE=/path/to/game/playtest/<game>.toml" && exit 2)
+	$(PT_ENV) $(PY) -m freefall_playtest doctor "$(PROFILE)"
+playtest: $(PY)
+	@test -n "$(PROFILE)" || (echo "usage: make playtest PROFILE=/path/to/game/playtest/<game>.toml [MINUTES=30] [PLANNER=spec]" && exit 2)
+	$(PT_ENV) $(PY) -m freefall_playtest run "$(PROFILE)" --minutes $(MINUTES) $(if $(PLANNER),--planner "$(PLANNER)")
+playtest-report: $(PY)
+	$(PT_ENV) $(PY) -m freefall_playtest report $(RUN)
+playtest-test: $(PY)
+	$(PT_ENV) $(PY) -m pytest playtest/tests -q -p no:cacheprovider
+# Verify one piece of work: the task's goals once, in order; exit 0 on PASS, 1 on FAIL.
+playtest-verify: $(PY)
+	@test -n "$(PROFILE)" -a -n "$(TASK)" || (echo "usage: make playtest-verify PROFILE=<game>.toml TASK=<task>.toml [MINUTES=20]" && exit 2)
+	$(PT_ENV) $(PY) -m freefall_playtest run "$(PROFILE)" --task "$(TASK)" --minutes $(MINUTES) $(if $(PLANNER),--planner "$(PLANNER)")
+# Browse runs and replays on this Mac (http://127.0.0.1:8097). HOST=0.0.0.0 shows them to the local network.
+HOST ?= 127.0.0.1
+playtest-serve: $(PY)
+	$(PT_ENV) $(PY) -m freefall_playtest serve --host $(HOST)

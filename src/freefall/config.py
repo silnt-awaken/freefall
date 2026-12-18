@@ -123,6 +123,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        "anthropic_effort",
     }
 )
 
@@ -284,6 +285,10 @@ class Config:
     # "none" to turn thinking off on a server that thinks by default. "" =
     # not sent. OpenRouter, DeepSeek and Vercel never send it.
     reasoning_effort: str = ""
+    # Anthropic: sent as `output_config.effort` when set ("low" keeps a planner
+    # turn quick and cheap); "" = the model's default. Billed thinking, so a
+    # cloned repo may not raise it either.
+    anthropic_effort: str = ""
 
     # storage
     runs_dir: str = "runs"
