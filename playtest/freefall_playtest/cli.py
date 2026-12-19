@@ -57,6 +57,7 @@ async def _run(args: argparse.Namespace) -> int:
         decider=args.decider,
         video=not args.no_video,
         marks=not args.no_marks,
+        clear_storage=args.clear_storage,
     )
     _logging(run.dir, args.verbose)
     stop = asyncio.Event()
@@ -182,6 +183,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--decider", help="override the profile's judge, e.g. jev; '' turns it off")
     r.add_argument("--no-video", action="store_true", help="do not record the simulator (no replay video)")
     r.add_argument("--no-marks", action="store_true", help="do not draw the bot's inputs on the page")
+    r.add_argument(
+        "--clear-storage",
+        action="store_true",
+        help="start as a first-time visitor: clear the page's storage (a sign-in, settings) before play",
+    )
     r.add_argument("--out", default=str(RUNS))
     r.add_argument("-v", "--verbose", action="store_true")
     d = sub.add_parser("doctor", help="check every piece without playing")

@@ -181,3 +181,90 @@ def test_fresh_safari_removes_only_tab_files(tmp_path, monkeypatch):
     assert ran and ran[0][:3] == ["xcrun", "simctl", "terminate"]
     monkeypatch.setattr(dev, "data_path", lambda: (_ for _ in ()).throw(D.DeviceError("gone")))
     assert dev.fresh_safari() == 0  # never raises
+
+
+class _Page:
+    """A text field the simulator types into late: each look at the page lets `rate` more keys land."""
+
+    def __init__(self, password=False, rate=5, drop=0, focused=True, selectable=True):
+        self.value, self.queue, self.password, self.rate, self.drop = "", "", password, rate, drop
+        self.focused, self.selectable, self.selected, self.keys_sent = focused, selectable, False, 0
+
+    async def evaluate(self, js):
+        from freefall_playtest import fields
+
+        self.value, self.queue = self.value + self.queue[: self.rate], self.queue[self.rate :]
+        if js == fields.FIELD_INFO_JS:
+            return {"len": len(self.value), "password": self.password} if self.focused else None
+        if js == fields.SELECT_ALL_JS:
+            self.selected = self.selectable
+            return self.selectable
+        assert not self.password, "a password field's value is never asked for"
+        import json
+        import re
+
+        want = json.loads(re.search(r"(?:=== |endsWith\()(\".*\")", js).group(1))
+        return self.value.endswith(want) if "endsWith" in js else self.value == want
+
+    # the device side
+    def text(self, s):
+        self.queue += s[: len(s) - self.drop]
+
+    def key(self, name):
+        self.keys_sent += 1
+        assert name == "backspace"
+        self.value = "" if self.selected else self.value[:-1]
+        self.selected = False
+
+    def clear_field(self, n=80):
+        self.keys_sent += 2 * n
+        self.value = self.value[: max(0, len(self.value) - n)]
+
+
+def _fast(monkeypatch):
+    from freefall_playtest import fields
+
+    monkeypatch.setattr(fields, "POLL_S", 0.005)
+    monkeypatch.setattr(fields, "STEADY_S", 0.02)
+    monkeypatch.setattr(fields, "STALL_S", 0.1)
+    return fields
+
+
+def test_type_waits_until_every_key_has_landed(monkeypatch):
+    import asyncio
+
+    fields = _fast(monkeypatch)
+    page = _Page(rate=3)
+    email = "playtest-9f8617@example.test"
+    note = asyncio.run(fields.type_text(page.evaluate, page, email))
+    assert page.value == email and not page.queue  # nothing left in flight for the next tap to take
+    assert "exactly what you typed" in note
+
+
+def test_type_reports_lost_keys_and_never_reads_a_password(monkeypatch):
+    import asyncio
+
+    fields = _fast(monkeypatch)
+    page = _Page(drop=3)
+    lost = asyncio.run(fields.type_text(page.evaluate, page, "abcdefgh"))
+    assert "only 5 of the 8" in lost and "clear it and type again" in lost
+    pw = _Page(password=True)
+    note = asyncio.run(fields.type_text(pw.evaluate, pw, "s3cret-throwaway"))
+    assert "password field now holds 16 characters" in note and "s3cret" not in note
+
+
+def test_clear_is_one_backspace_after_select_all_and_checks_the_field(monkeypatch):
+    import asyncio
+
+    fields = _fast(monkeypatch)
+    page = _Page(rate=100)
+    page.value = "playtest-9f8617@ytest-9f8617playt"
+    assert asyncio.run(fields.clear(page.evaluate, page)) == "the field is empty"
+    assert page.value == "" and page.keys_sent == 1
+    stubborn = _Page(selectable=False)
+    stubborn.value = "x" * 30
+    assert asyncio.run(fields.clear(stubborn.evaluate, stubborn)) == "the field is empty"
+    assert stubborn.keys_sent == 2 * 32  # exactly what was there, not 160 blind keys
+    nobody = _Page(focused=False)
+    assert "tap the field first" in asyncio.run(fields.clear(nobody.evaluate, nobody))
+    assert nobody.keys_sent == 0

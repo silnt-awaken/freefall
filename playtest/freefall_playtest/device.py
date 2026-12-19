@@ -246,7 +246,8 @@ class SimDevice:
 
     def clear_field(self, n: int = 80) -> None:
         """Empty the focused text field wherever its cursor is: deletes right of it, then left of it."""
-        _run([self.idb, "ui", "key-sequence", "--udid", self.udid, *([str(FORWARD_DELETE)] * n), *(["42"] * n)])
+        keys = [str(FORWARD_DELETE)] * n + ["42"] * n
+        _run([self.idb, "ui", "key-sequence", "--udid", self.udid, *keys], timeout=20.0 + 0.2 * len(keys))
 
     def key(self, name: str) -> None:
         code = HID_KEYS.get(name.lower())

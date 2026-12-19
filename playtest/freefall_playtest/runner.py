@@ -31,6 +31,7 @@ from freefall.providers import get_provider
 from freefall.providers.base import ProviderError
 from freefall.types import Frame, Message
 
+from . import fields
 from . import services as svc_mod
 from .device import DeviceError, SimDevice
 from .inspector import Inspector, InspectorError
@@ -101,7 +102,9 @@ you are doing and why>`; it is shown to the people watching. Coordinates are scr
   done "..."                the current goal is reached; say how you know
 
 Typing: tap a text field once (never long-press it), then type. A field that already has text:
-tap it, `clear`, then type (typing adds to what is there). In landscape the keyboard can hide a
+tap it, `clear`, then type (typing adds to what is there). After each type or clear you are told
+what the field holds: trust that over the screenshot, because a long entry scrolls inside a narrow
+field and only part of it shows. In landscape the keyboard can hide a
 form's button: after the last field, `press return` submits the form. If an iOS menu (Cut, Copy, Paste)
 or a keyboard bar covers the page, tap the check mark or an empty part of the page to close it;
 do not tap the menu's items. Up to 6 lines a turn. Each turn takes a few seconds to plan, so in a fight send several actions
@@ -210,9 +213,11 @@ class Run:
         decider: str | None = None,
         video: bool = True,
         marks: bool = True,
+        clear_storage: bool = False,
     ):
         self.p = profile
         self.task = task
+        self.clear_storage = clear_storage
         self.mode = "verify" if task else "soak"
         self.minutes = minutes
         self.planner_spec = planner or profile.planner
@@ -305,6 +310,8 @@ class Run:
         self.inspector.start_proxy()
         await self.inspector.connect(timeout=60)
         await self._ensure_orientation()
+        if self.clear_storage:
+            await self._clear_site_storage()
         self.marks = Marks(self.inspector, enabled=self.want_marks)
         if self.want_video:
             self.rec = Recorder(udid, self.dir, p.rotation)
@@ -602,10 +609,11 @@ class Run:
                     await asyncio.to_thread(d.swipe, x1, y1, x2, y2, ms / 1000)
                 elif c.verb == "type":
                     await m.caption("type: " + self.mask(a["text"]))
-                    await asyncio.to_thread(d.text, a["text"])
+                    # Waits until the field has every key, so the next tap cannot take the rest of them.
+                    notes.append(await fields.type_text(self.inspector.evaluate, d, a["text"]))
                 elif c.verb == "clear":
                     await m.caption("clear the field")
-                    await asyncio.to_thread(d.clear_field)
+                    notes.append(await fields.clear(self.inspector.evaluate, d))
                 elif c.verb == "press":
                     await m.caption("key: " + "+".join(a["keys"]))
                     for k in a["keys"]:
@@ -643,6 +651,40 @@ class Run:
                 continue
             sev = "bug" if m.level == "error" else "warning"
             self.finding(f"console_{m.level}", sev, text + where, turn, img)
+
+    async def _clear_site_storage(self) -> None:
+        """Start as a first-time visitor: delete the page's IndexedDB databases, local and session
+        storage and cookies (a sign-in, settings), then reload. Never fails the run."""
+        ev = self.inspector.evaluate
+        try:
+            await ev(
+                "window.__ffptDbs = null; (indexedDB.databases ? indexedDB.databases() : Promise.resolve([]))"
+                ".then(d => { window.__ffptDbs = d.map(x => x.name); }, () => { window.__ffptDbs = []; }); true"
+            )
+            names = None
+            for _ in range(40):
+                names = await ev("window.__ffptDbs")
+                if names is not None:
+                    break
+                await asyncio.sleep(0.1)
+            cleared = await ev(
+                "(() => { const names = window.__ffptDbs || []; names.forEach(n => indexedDB.deleteDatabase(n));"
+                " const ls = localStorage.length; localStorage.clear(); sessionStorage.clear();"
+                " document.cookie.split(';').forEach(c => { const k = c.split('=')[0].trim();"
+                " if (k) document.cookie = k + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/'; });"
+                " return { dbs: names, localStorage: ls }; })()"
+            )
+            log.info("site storage cleared (a first-time visitor): %s", cleared)
+            try:  # a database the page holds open is deleted as the page unloads, before the new one opens it
+                await ev("setTimeout(() => location.reload(), 50); true")
+            except Exception:  # noqa: BLE001 - the page going away mid-answer
+                pass
+            await asyncio.sleep(5)
+            await self.inspector.connect(timeout=60)
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "could not clear the site's storage, playing as a returning visitor (%s): %s", type(e).__name__, e
+            )
 
     async def _recover(self, why: str, turn: int, img) -> None:
         self.recoveries += 1

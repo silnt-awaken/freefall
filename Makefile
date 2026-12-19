@@ -325,15 +325,16 @@ playtest-doctor: $(PY)
 	$(PT_ENV) $(PY) -m freefall_playtest doctor "$(PROFILE)"
 playtest: $(PY)
 	@test -n "$(PROFILE)" || (echo "usage: make playtest PROFILE=/path/to/game/playtest/<game>.toml [MINUTES=30] [PLANNER=spec]" && exit 2)
-	$(PT_ENV) $(PY) -m freefall_playtest run "$(PROFILE)" --minutes $(MINUTES) $(if $(PLANNER),--planner "$(PLANNER)")
+	$(PT_ENV) $(PY) -m freefall_playtest run "$(PROFILE)" --minutes $(MINUTES) $(if $(PLANNER),--planner "$(PLANNER)") $(if $(FRESH),--clear-storage)
 playtest-report: $(PY)
 	$(PT_ENV) $(PY) -m freefall_playtest report $(RUN)
 playtest-test: $(PY)
 	$(PT_ENV) $(PY) -m pytest playtest/tests -q -p no:cacheprovider
 # Verify one piece of work: the task's goals once, in order; exit 0 on PASS, 1 on FAIL.
+# FRESH=1 (here or on playtest) starts as a first-time visitor: the page's storage, its sign-in too, is cleared.
 playtest-verify: $(PY)
 	@test -n "$(PROFILE)" -a -n "$(TASK)" || (echo "usage: make playtest-verify PROFILE=<game>.toml TASK=<task>.toml [MINUTES=20]" && exit 2)
-	$(PT_ENV) $(PY) -m freefall_playtest run "$(PROFILE)" --task "$(TASK)" --minutes $(MINUTES) $(if $(PLANNER),--planner "$(PLANNER)")
+	$(PT_ENV) $(PY) -m freefall_playtest run "$(PROFILE)" --task "$(TASK)" --minutes $(MINUTES) $(if $(PLANNER),--planner "$(PLANNER)") $(if $(FRESH),--clear-storage)
 # Browse runs and replays on this Mac (http://127.0.0.1:8097). HOST=0.0.0.0 shows them to the local network.
 HOST ?= 127.0.0.1
 playtest-serve: $(PY)
