@@ -197,6 +197,9 @@ class BrainConfig:
     # The model sees its own drawings in the screenshots (the client lets
     # the drawing layer into capture). The prompt says which marks are its own.
     draw_visible: bool = False
+    # The name and manner the client's app gives the agent (session.create
+    # `persona`, prompt.persona_from); None: it is Freefall.
+    persona: tuple[str, str] | None = None
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
@@ -501,6 +504,9 @@ class Brain:
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
+        # Verbs of the whole run, kept the same way: a run that never wrote a
+        # line that changes the computer has nothing on screen to verify.
+        self._run_verbs: set[str] = set()
         self.draw_budget = draw.DrawBudget()
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
@@ -1316,6 +1322,7 @@ class Brain:
                 assessment.cancel()
             return
         self._turn_verbs.add(cmd.verb)
+        self._run_verbs.add(cmd.verb)
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -1777,6 +1784,7 @@ class Brain:
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
+            persona=self.cfg.persona,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -1994,6 +2002,14 @@ class Brain:
         """This turn said something and did nothing else: no action, no wait,
         no pointing or inspecting, no done."""
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
+
+    def _answered(self) -> bool:
+        """This turn said something and wrote done, and the run never wrote a
+        line that changes the computer: the task was a question ("who are
+        you?", "tell me a joke") and the say line is its answer. Nothing on
+        screen can show that, so step_done is not asked: it would say "not
+        done", and every further turn would only say the answer again."""
+        return "say" in self._turn_verbs and not self._run_verbs & MUTATING
 
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
@@ -2460,6 +2476,12 @@ class Brain:
                 # answers with a new request.
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
+                break
+            if self._done_summary is not None and self._answered():
+                # The answer was given aloud and nothing was done on the
+                # computer. It is the outcome, like a question's ("asked").
+                result.status, result.summary = "done", self.said[-1]
+                self._log("answered", turn=turn)
                 break
             if self._done_summary is not None:
                 summary = self._done_summary

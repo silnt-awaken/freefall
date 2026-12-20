@@ -249,6 +249,49 @@ def _guide_prompt(platform: str, draw: bool = True) -> str:
     return prompt.replace("things on their Mac", f"things on their {PLATFORM_NAMES[platform]} computer")
 
 
+# A persona (session.create `persona`): the name and manner the client's app
+# gives the agent, for an app that shows it as a character of its own. Only the
+# app that started the brain may set one (server/session.py). The name replaces
+# "Freefall" in the prompt's first words; the rest is appended, so the planner
+# rules above it stay as they are.
+PERSONA_NAME_MAX = 24
+PERSONA_ABOUT_MAX = 600
+
+PERSONA_WHO = """
+Who you are to the user: {name}. {about}
+- Speak as {name} in every say line: in the first person, in plain spoken words (they are read aloud), one or two short sentences.
+- Never call yourself Freefall, an AI model or anyone's assistant, and never name the model or company behind you. Asked who you are, you are {name}.
+"""
+
+PERSONA_ANSWER = """- When the user only asks you something or chats (who you are, what you can do, a joke, something you know or can see on the screen) and nothing has to be done on the computer, answer with one say "..." line and then done "answered". Do not touch the computer for that.
+"""
+
+
+def persona_from(data) -> tuple[str, str] | None:
+    """session.create's `persona` as (name, about); None when there is none.
+    The name is a few letters (it is written into the prompt's first words);
+    the line about it is made one plain line, without marker sequences."""
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("invalid persona")
+    name, about = data.get("name"), data.get("about", "")
+    if not isinstance(name, str) or not isinstance(about, str) or len(about) > PERSONA_ABOUT_MAX:
+        raise ValueError("invalid persona")
+    name = name.strip()
+    if not (0 < len(name) <= PERSONA_NAME_MAX and name[0].isalpha() and all(c.isalpha() or c in " -'" for c in name)):
+        raise ValueError("invalid persona")
+    return name, plain_note(about)
+
+
+def _persona_prompt(persona: tuple[str, str] | None, guide: bool) -> str:
+    if not persona:
+        return ""
+    name, about = persona
+    who = PERSONA_WHO.format(name=name, about=about).replace(f"{name}. \n", f"{name}.\n")
+    return who if guide else who + PERSONA_ANSWER
+
+
 def system_prompt(
     space: str = "pixels",
     *,
@@ -260,6 +303,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    persona: tuple[str, str] | None = None,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -278,9 +322,14 @@ def system_prompt(
     the v1 Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
+    persona: (name, about) from session.create (persona_from): the agent is
+    called that instead of Freefall and answers questions aloud as it.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
+    if persona:
+        prompt = prompt.replace("You are Freefall", f"You are {persona[0]}", 1)
+    who = _persona_prompt(persona, guide)
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
@@ -294,9 +343,9 @@ def system_prompt(
     seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-        return prompt + el + seen + _language_hint(language)
+        return prompt + el + seen + _language_hint(language) + who
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language) + who
 
 
 def build_context(

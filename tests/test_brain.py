@@ -336,6 +336,40 @@ def test_a_question_to_the_user_ends_the_run_instead_of_asking_again():
     assert len(provider.calls) == 1
 
 
+def test_an_answer_given_aloud_is_done_and_is_not_said_again():
+    """A question answered in words ("who are you?") changes nothing on
+    screen, so step_done has nothing to see and says "not done". The run must
+    end with the answer: another turn only says the same answer again, up to
+    max_turns times, and then reports a failure."""
+    answer = 'say "I can open apps and look things up."\ndone "answered"\n'
+    brain, provider, _, _ = make(
+        answer,
+        decider=FakeDecider({"risk": 0, "step_done": 0.1}),
+        max_turns=6,
+        dry_run=False,
+        app_response_timeout_s=0.01,
+    )
+    result = asyncio.run(brain.run("who are you?"))
+    assert result.status == "done" and result.turns == 1 and result.error is None
+    assert result.summary == "I can open apps and look things up." and result.verified_p is None
+    assert len(provider.calls) == 1 and brain.said == ["I can open apps and look things up."]
+
+
+def test_a_done_that_also_says_something_is_still_checked_after_the_run_acted():
+    # Only a run that never touched the computer is an answer. After a click,
+    # "say ... done" claims an effect, and the screen is still asked.
+    brain, provider, _, _ = make(
+        ["click 10 10\n", 'say "Opened it"\ndone "opened"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.1}),
+        max_turns=2,
+        dry_run=False,
+        app_response_timeout_s=0.01,
+    )
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("open the file"))
+    assert result.status == "unverified" and result.verified_p == 0.1
+
+
 def test_saying_while_acting_or_waiting_is_not_a_question():
     # Narration with an action, or with a wait for the page, keeps the run going.
     for turn in ('say "Opening Chrome"\npress cmd+space\n', 'say "Waiting for the page"\nwait 100\n'):
