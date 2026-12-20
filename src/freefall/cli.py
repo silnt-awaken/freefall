@@ -1794,13 +1794,40 @@ def exit_with_app(stdin=None) -> None:
 
     def watch():
         try:
-            while stream.read(4096):
-                pass
+            if sys.platform != "win32" or not _wait_for_pipe_end(stream):
+                while stream.read(4096):
+                    pass
         except (OSError, ValueError):
             pass
         os.kill(os.getpid(), signal.SIGTERM)
 
     threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
+
+
+def _wait_for_pipe_end(stream) -> bool:
+    """Windows: return True once the other end of `stream`, a pipe, is closed,
+    without ever blocking in a read. False at once when it is not a pipe.
+
+    While a thread is blocked reading a pipe, Windows makes other threads wait
+    when they ask what kind of handle it is, and a native library that sets up
+    its own C runtime asks that about stdin as it loads. With the speech model
+    on, numpy's loaded after this watcher had started and never finished, the
+    loader stayed locked, and the brain answered no request (seen 2026-12-19
+    with whisper:small). Polling the pipe leaves nothing blocked."""
+    import ctypes
+    import msvcrt
+    import time
+
+    kernel32 = ctypes.windll.kernel32
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+    if kernel32.GetFileType(handle) != 3:  # FILE_TYPE_PIPE
+        return False
+    waiting = ctypes.c_ulong()
+    while kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(waiting), None):
+        if waiting.value and not os.read(stream.fileno(), waiting.value):
+            break
+        time.sleep(0.25)
+    return True
 
 
 def cmd_serve(args):
