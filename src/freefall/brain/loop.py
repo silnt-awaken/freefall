@@ -539,6 +539,7 @@ class Brain:
         # a refresh or a sent message must not make the action happen twice).
         self._ran_actions: list[str] = []
         self._claimed: set[str] = set()
+        self._changes_at_claim: int | None = None  # the ring's change count when lines were claimed
         self._said_since_act = False  # a say ran after the last action that ran: the report
         self._turn_acted = False  # an action line ran this turn
         self.draw_budget = draw.DrawBudget()
@@ -2082,6 +2083,11 @@ class Brain:
             return "it already ran before done was written"
         return None
 
+    def _moved_since_claim(self) -> bool:
+        """The screen changed since the lines that ran were claimed (counted, not timed: see _settle)."""
+        now = getattr(self.ring, "changes", None)
+        return self._changes_at_claim is not None and now is not None and now > self._changes_at_claim
+
     def _done_refused(self, turn: int, result: RunResult, summary: str, why: str) -> bool:
         """A done the check refused, after the run acted. True ends the run
         unverified: the model already reported it to the person (a say after
@@ -2093,8 +2099,21 @@ class Brain:
         ended = None
         if self._said_since_act:
             ended = "told the user"
+        elif self._claimed and not self._turn_acted and self._repeat_blocked and not self._moved_since_claim():
+            # The model wrote the lines that had already run once more, and
+            # the screen has not changed since: the repeat guard's outcome,
+            # one copy sooner. On a screen that changed (a refresh, a wizard's
+            # Next) it is not stuck: the run ends unverified below.
+            result.status = "stuck"
+            again = "; ".join(self._repeat_blocked)
+            result.error = f"skipped the same actions written again after done was refused: {again}"[:300]
+            self._log("done_check", ok=False, reason=why, ended="stuck", turn=turn)
+            self.print(f"stuck: the same actions again after done was refused ({why})")
+            return True
         elif self._claimed and not self._turn_acted:
             ended = "wrote done again without a new action"
+            if self._repeat_blocked:
+                ended = "wrote the same actions again"
         if ended is not None:
             result.status, result.summary = "unverified", summary
             result.error = f"model said done and {ended}, but {why}; not tried again, so no action runs twice"
@@ -2102,6 +2121,7 @@ class Brain:
             self.print(f"done not confirmed ({why}); ended: the model {ended}")
             return True
         self._claimed.update(self._ran_actions)
+        self._changes_at_claim = getattr(self.ring, "changes", None)
         ran = "; ".join(dict.fromkeys(self._ran_actions))
         self.feedback.append(
             f"These lines already ran and will not run again: {ran}. If they did what the task asks and the "

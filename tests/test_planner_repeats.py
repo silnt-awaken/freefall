@@ -13,23 +13,28 @@ from test_brain import _clicks, _live, _screen_moves_after_each_action
 
 @pytest.mark.parametrize("limit", [3, 6])
 def test_a_failed_done_check_does_not_reset_repeated_clicks(limit):
+    # Since the owner's "refresh my X feed" (say-once), a line that ran before
+    # a refused done is not run again: the second copy is skipped and the run
+    # is stuck one turn sooner (it used to click twice and stop at turn 3).
     brain, provider, backend, _ = _live('click 746 519\ndone "opened"\n', max_turns=limit)
     result = asyncio.run(brain.run("open the video"))
-    assert result.status == "stuck" and result.turns == 3
-    assert _clicks(backend) == 2 and len(provider.calls) == 3
+    assert result.status == "stuck" and result.turns == 2
+    assert _clicks(backend) == 1 and len(provider.calls) == 2
     assert "click 746 519" in result.error
-    feedback = provider.calls[2]["messages"][1].content
+    feedback = provider.calls[1]["messages"][1].content
     # The click changed nothing, so done was refused before the verifier (public #624).
-    assert "changed nothing on screen" in feedback and "exactly the same actions" in feedback
+    assert "changed nothing on screen" in feedback and "will not run again" in feedback
 
 
 def test_a_failed_verifier_check_does_not_reset_repeated_actions():
     """Typing is outside the no-change check: the verifier refuses the done."""
     brain, provider, backend, _ = _live('type "video"\ndone "opened"\n', max_turns=6)
     result = asyncio.run(brain.run("open the video"))
-    assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
-    feedback = provider.calls[2]["messages"][1].content
-    assert "Verifier thinks" in feedback and "exactly the same actions" in feedback
+    # One turn sooner than before say-once: the typing is not run a second time.
+    assert result.status == "stuck" and result.turns == 2 and len(provider.calls) == 2
+    assert "video" not in result.error  # typed text is never quoted
+    feedback = provider.calls[1]["messages"][1].content
+    assert "Verifier thinks" in feedback and "will not run again" in feedback
 
 
 def test_shorter_third_attempt_reports_only_the_skipped_prefix():
@@ -41,10 +46,14 @@ def test_shorter_third_attempt_reports_only_the_skipped_prefix():
 
 
 def test_retries_with_a_changed_screen_can_make_progress():
+    # A changed screen is not "stuck". But since say-once a line that ran
+    # before a refused done is not run again (the owner's refresh ran six
+    # times): the click runs once and the run ends unverified (it used to
+    # click four times, once per turn).
     brain, _, backend, _ = _live('click 746 519\ndone "finished"\n', max_turns=4)
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("finish the setup wizard"))
-    assert result.status == "unverified" and _clicks(backend) == 4
+    assert result.status == "unverified" and _clicks(backend) == 1
 
 
 def test_a_failed_done_check_does_not_settle_twice():
@@ -56,7 +65,9 @@ def test_a_failed_done_check_does_not_settle_twice():
 
     brain._settle = settle
     result = asyncio.run(brain.run("open the video"))
-    assert result.status == "unverified" and len(calls) == 2
+    # One settle per turn. The second turn writes the same click on an
+    # unchanged screen: stuck (it was "unverified" for no turns left).
+    assert result.status == "stuck" and len(calls) == 2
 
 
 @pytest.mark.parametrize("verb", ["type", "write"])

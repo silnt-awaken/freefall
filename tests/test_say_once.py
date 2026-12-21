@@ -72,11 +72,13 @@ def test_a_report_the_check_confirms_is_done():
 
 def test_a_done_without_a_report_is_not_followed_by_the_same_action_again():
     # No say after the action: the run goes on once, but the lines that
-    # already ran are not run again, and done alone then ends the run.
+    # already ran are not run again. Written again on a refreshed (changed)
+    # screen, the run ends unverified, not stuck.
     brain, provider, sent = _live('press f5\ndone "refreshed the feed"\n')
     result = asyncio.run(brain.run("refresh my X feed"))
     assert sent.count("press") == 1
     assert len(provider.calls) == 2 and result.status == "unverified"
+    assert "wrote the same actions again" in result.error
     told = "\n".join(str(m.content) for m in provider.calls[1]["messages"])
     assert "press f5" in told and "write done alone" in told
 
