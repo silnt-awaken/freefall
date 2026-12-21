@@ -17,10 +17,16 @@ _NOTE_MARKERS = re.compile(
 )
 
 
+# Invisible Unicode tag characters (U+E0000 to U+E007F): text a model can read
+# and a person cannot see.
+_TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
+
+
 def plain_note(text: str) -> str:
     """A note (or its app's name) as one plain line: no newlines, no marker
-    sequences, so it can only read as the user's own words."""
-    out = " ".join(str(text).split())
+    sequences, no invisible tag characters, so it can only read as the user's
+    own words."""
+    out = " ".join(_TAG_CHARS.sub("", str(text)).split())
     while True:
         cleaned = " ".join(_NOTE_MARKERS.sub(" ", out).split())
         if cleaned == out:

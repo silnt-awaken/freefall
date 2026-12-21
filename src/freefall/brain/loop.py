@@ -160,6 +160,21 @@ def sends_keys(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
 
+_LINE_VERB = re.compile(r"[a-z_]{1,16}(?=\s|$)")
+
+
+def _line_fields(raw: str) -> dict:
+    """A model's line as the run log keeps it: its verb and size, never its
+    words (a say or a type can name the user's windows and documents)."""
+    found = _LINE_VERB.match(raw.strip())
+    return {"verb": found.group(0) if found else "?", "chars": len(raw)}
+
+
+def _line_shape(raw: str) -> str:
+    fields = _line_fields(raw)
+    return f"{fields['verb']} line, {fields['chars']} chars"
+
+
 @dataclass
 class BrainConfig:
     max_turns: int = 6
@@ -1370,7 +1385,7 @@ class Brain:
         if cmd.verb == "task":
             self._task_cmd(cmd)
         elif cmd.verb == "say":
-            self.print(f'say: "{cmd.args["text"]}"')
+            self.print(f"say: {len(cmd.args['text'])} chars")
             self.said.append(cmd.args["text"])
         elif cmd.verb in ("answer", "el_answer"):
             self.print(f"answer: {len(cmd.args['text'])} chars")
@@ -1855,18 +1870,18 @@ class Brain:
             for p in parsed:
                 if done_queued:
                     # `done` ends the turn: lines the model wrote after it never run.
-                    self.print(f"ignored after done: {p.raw}")
-                    self._log("after_done", turn=turn, raw=p.raw)
+                    self.print(f"ignored after done: {_line_shape(p.raw)}")
+                    self._log("after_done", turn=turn, **_line_fields(p.raw))
                     continue
                 if rejected:
-                    self.print(f"skipped after a rejected line: {p.raw}")
-                    self._log("after_rejected", turn=turn, raw=p.raw)
+                    self.print(f"skipped after a rejected line: {_line_shape(p.raw)}")
+                    self._log("after_rejected", turn=turn, **_line_fields(p.raw))
                     skipped.append(p.raw)
                     continue
                 if isinstance(p, Rejected):
-                    self.print(f"rejected: {p.raw!r} ({p.reason})")
+                    self.print(f"rejected: {_line_shape(p.raw)} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
-                    self._log("rejected", raw=p.raw, reason=p.reason)
+                    self._log("rejected", **_line_fields(p.raw), reason=p.reason)
                     rejected = True
                     continue
                 n_cmds += 1
@@ -1936,8 +1951,8 @@ class Brain:
                     # command the model never meant. The finished lines ran.
                     cut = parser.buffer.strip()
                     parser.buffer = ""
-                    self.print(f"reply cut at the token limit: {cut[:80]!r} did not run")
-                    self._log("reply_cut", turn=turn, raw=cut)
+                    self.print(f"reply cut at the token limit: {_line_shape(cut)} did not run")
+                    self._log("reply_cut", turn=turn, **_line_fields(cut))
                     self.feedback.append(
                         f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
                         "Resend that command, and keep replies shorter."

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from freefall.brain.prompt import PERSONA_ROOM, system_prompt
+from freefall.brain.prompt import PERSONA_ROOM, plain_note, system_prompt
 from freefall.config import Config
 from freefall.server.session import MAX_ROOM_CHARS, ROOM_END, ROOM_START, Session, room_hint
 
@@ -76,6 +76,38 @@ def test_the_hint_is_fenced_untrusted_and_plain():
     assert body.strip().split("\n")[0] == 'Computer "PC"'
     assert len(body.strip().split("\n")) == 3
     assert len(room_hint("y" * (3 * MAX_ROOM_CHARS))) < MAX_ROOM_CHARS + 600
+
+
+def test_invisible_tag_characters_are_no_text():
+    assert plain_note("a\U000e0041\U000e0001b\U000e007f") == "ab"
+    hint = room_hint('- window x.exe "Plan\U000e0049\U000e0067\U000e006e"')
+    assert not any(0xE0000 <= ord(c) <= 0xE007F for c in hint)
+
+
+def test_the_run_log_keeps_the_verb_and_size_of_lines_never_their_words():
+    """With the room note she names windows: lines the run log keeps whole
+    (a say, a line after done or after a rejected one, a rejected line) are
+    logged and printed as their verb and size."""
+    from test_brain import make
+
+    logged, printed = [], []
+    too_long = "Secret Plan " + "x" * 2001  # over the type limit: rejected
+    for script in (
+        'say "on the PC: Secret Plan.docx"\ndone "ok"\ntype "Secret Plan"\n',
+        [f'type "{too_long}"\ntype "Secret Plan"\n', 'done "ok"\n'],
+    ):
+        brain, *_ = make(script)
+        log = brain._log
+        brain._log = lambda kind, log=log, **kw: (logged.append((kind, kw)), log(kind, **kw))
+        brain.print = printed.append
+        asyncio.run(brain.run("test"))
+    assert ("after_done", {"turn": 1, "verb": "type", "chars": len('type "Secret Plan"')}) in logged
+    assert any(kind == "rejected" and kw.get("verb") == "type" for kind, kw in logged)
+    assert any(kind == "after_rejected" and kw.get("verb") == "type" for kind, kw in logged)
+    kinds = ("after_done", "after_rejected", "rejected", "reply_cut")
+    assert not any("Secret" in str(kw) for kind, kw in logged if kind in kinds)
+    shown = [p for p in printed if p.startswith(("say:", "ignored after done", "skipped after", "rejected", "reply cut"))]
+    assert any(p.startswith("say:") for p in shown) and not any("Secret" in p for p in shown), shown
 
 
 def test_with_a_note_the_persona_knows_the_room_and_without_one_nothing_changes():
