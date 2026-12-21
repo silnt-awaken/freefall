@@ -142,3 +142,34 @@ def test_a_windows_session_plans_ctrl_end_to_end(monkeypatch):
 
     lines = asyncio.run(run())
     assert lines == ["press control+="], lines
+
+
+def test_a_phone_client_is_told_its_apps_and_opens_them_by_name():
+    apps = ("Chrome", "Tinder", "X")
+    p = system_prompt(platform="linux", app_client=True, phone_apps=apps)
+    assert "This device is an Android phone" in p
+    assert 'open "Name"               (open an app on the phone' in p
+    assert 'Apps on this phone: "Chrome", "Tinder", "X".' in p
+    assert "Twitter for X" in p
+    # A computer's prompt is unchanged.
+    assert "Android phone" not in system_prompt(platform="linux", app_client=True)
+    # Guide mode never acts: it knows the apps, without the open line.
+    guide = system_prompt(platform="linux", guide=True, phone_apps=apps)
+    assert '"Tinder"' in guide and "open an app on the phone" not in guide
+
+
+def test_session_create_reads_the_phones_apps():
+    async def create(**extra):
+        s = Session(Config(provider="fake", decider="fake"))
+        try:
+            await s.create({"mode": "dry-run", "modes": ["dry-run"], **extra})
+            return s.phone_apps
+        finally:
+            s.tasks.close()
+
+    assert asyncio.run(create(phone_apps=["X", " Chrome ", "X"])) == ("X", "Chrome")
+    assert asyncio.run(create()) is None
+    assert asyncio.run(create(phone_apps=[])) is None
+    for bad in ("X", [1], ["a\nb"], ["z" * 81], ["x"] * 401):
+        with pytest.raises(ValueError):
+            asyncio.run(create(phone_apps=bad))

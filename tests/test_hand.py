@@ -11,6 +11,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from brain_host import as_brain_host
 
 from freefall.brain.prompt import HAND_PROMPT, system_prompt
 from freefall.commands import MAX_HAND_NAME_CHARS, MAX_HAND_TEXT_CHARS, Command, Rejected, parse_line
@@ -108,6 +109,26 @@ def test_hand_is_offered_with_a_note_and_never_for_a_handed_request():
     s = _session(hand=False)
     _receive(s, "room.set", {"text": NOTE})
     assert s.brain(planning=True).cfg.hand is False
+
+
+def test_a_phone_takes_a_handed_request_with_its_apps_and_both_reach_the_prompt(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    # The owner's case: the Android phone's host (phone_apps) is the computer a
+    # request was handed to. Its apps and the hand-off live side by side.
+    s = Session(Config(provider="fake:scripted", decider="local", grounder=""))
+    s.owner = True
+    s.local = False
+    s.emit = AsyncMock()
+    asyncio.run(s.create({"modes": ["dry-run"], "platform": "linux", "phone_apps": ["Maps", "Chrome"], "hand": True}))
+    assert s.phone_apps == ("Maps", "Chrome") and s.hand is True
+    _receive(s, "room.set", {"text": NOTE})
+    cfg = s.brain(planning=True).cfg
+    assert cfg.phone_apps == ("Maps", "Chrome") and cfg.hand is True
+    assert HAND_PROMPT in system_prompt(platform="linux", hand=True, phone_apps=cfg.phone_apps)
+    s.start = AsyncMock()
+    _receive(s, "input.text.append", {"text": "open Maps", "handed": True})
+    cfg = s.brain(planning=True).cfg
+    assert cfg.phone_apps == ("Maps", "Chrome") and cfg.hand is False  # never handed on
 
 
 def _run(script, **cfg):

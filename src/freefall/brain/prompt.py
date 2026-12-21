@@ -151,6 +151,50 @@ BACKGROUND_HINT = (
     "typing or pressing keys there."
 )
 
+# A phone client (session.create `phone_apps`, sent by an Elsewhere host on an
+# Android phone): the planner knows it is a phone, opens apps by the names its
+# launcher shows, and leaves the desktop keyboard habits out.
+PHONE_OPEN_LINE = 'open "Name"               (open an app on the phone by its name from the list below: open "Chrome")\n'
+PHONE_MAX_APPS = 400
+PHONE_MAX_APP_CHARS = 80
+
+
+def phone_section(apps: tuple[str, ...], guide: bool = False) -> str:
+    """What the planner is told about a phone: that it is one, how it differs
+    from a computer, and the apps on it (`apps`, the host's launcher names)."""
+    names = ", ".join(f'"{name}"' for name in apps)
+    if guide:
+        return (
+            "\nThis device is an Android phone, shown as one portrait screen. Apps on it: "
+            f"{names}.\n"
+        )
+    return (
+        "\nThis device is an Android phone, not a computer, shown as one portrait screen:\n"
+        '- To open or switch to an app write open "Name" with its name from this list, never by looking for its '
+        "icon or the app drawer. When the user names an app loosely (Twitter for X, Insta for Instagram), write "
+        "the list's name. If the app is not in the list, say so instead of searching for it.\n"
+        "- A click is a tap and drag is a swipe: scroll by dragging, hold by a long press. press escape goes Back.\n"
+        "- Keyboard shortcuts do nothing outside a text field: no Start, app search, alt+tab or ctrl+l. Tap the "
+        "field first, then type.\n"
+        f"Apps on this phone: {names}.\n"
+    )
+
+
+def phone_apps_from(value) -> tuple[str, ...] | None:
+    """session.create `phone_apps`: printable names of at most PHONE_MAX_APP_CHARS,
+    at most PHONE_MAX_APPS. None when absent; ValueError when malformed."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) > PHONE_MAX_APPS:
+        raise ValueError("invalid phone_apps")
+    names = []
+    for name in value:
+        if not (isinstance(name, str) and name.strip() and len(name) <= PHONE_MAX_APP_CHARS and name.isprintable()):
+            raise ValueError("invalid phone_apps")
+        names.append(name.strip())
+    return tuple(dict.fromkeys(names)) or None
+
+
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
 POINT_PROMPT = """
@@ -337,6 +381,7 @@ def system_prompt(
     persona: tuple[str, str] | None = None,
     room: bool = False,
     hand: bool = False,
+    phone_apps: tuple[str, ...] | None = None,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -361,6 +406,9 @@ def system_prompt(
     Nothing changes without a persona.
     hand: this request may be handed to another computer in the room note
     (HAND_PROMPT; never in Guide mode).
+    phone_apps: the client is an Android phone with these launcher apps
+    (session.create `phone_apps`): `open "Name"` opens them, and the prompt
+    says it is a phone (phone_section).
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -371,6 +419,9 @@ def system_prompt(
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
+    if phone_apps and not guide:
+        prompt = prompt.replace("wait MS ", PHONE_OPEN_LINE + "wait MS ", 1)
+    phone = phone_section(phone_apps, guide) if phone_apps else ""
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":
@@ -380,10 +431,10 @@ def system_prompt(
     seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-        return prompt + el + seen + _language_hint(language) + who
+        return prompt + el + seen + phone + _language_hint(language) + who
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
     handing = HAND_PROMPT if hand else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language) + who + handing
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + phone + _language_hint(language) + who + handing
 
 
 def build_context(
