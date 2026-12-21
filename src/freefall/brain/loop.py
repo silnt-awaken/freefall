@@ -234,6 +234,9 @@ class BrainConfig:
     room: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
+    # The client is an Android phone with these launcher apps (session.create
+    # `phone_apps`): the prompt says so and opens them by name.
+    phone_apps: tuple[str, ...] | None = None
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -765,7 +768,7 @@ class Brain:
                     self._finish_timing(timing)
                     return
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+                can_open = self.cfg.app_client and (resolve_platform(self.cfg.platform) == "macos" or bool(self.cfg.phone_apps))
                 how = (
                     'To launch or switch to an app write open "App Name".'
                     if can_open
@@ -1849,6 +1852,7 @@ class Brain:
             draw_visible=self.cfg.draw_visible,
             persona=self.cfg.persona,
             room=self.cfg.room,
+            phone_apps=self.cfg.phone_apps,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
