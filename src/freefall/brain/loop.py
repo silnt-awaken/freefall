@@ -111,6 +111,14 @@ def say_key(text: str) -> str:
     return " ".join("".join(c if c.isalnum() else " " for c in text.casefold()).split())
 
 
+def shown_line(cmd: Command) -> str:
+    """An action line as the model is told it back after a refused done:
+    typed text as its size only (the feedback reaches the run log)."""
+    if cmd.verb in ("type", "el_type"):
+        return f"{cmd.verb} [{len(cmd.args.get('text', ''))} chars]"
+    return cmd.as_written
+
+
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
@@ -534,14 +542,13 @@ class Brain:
         # Said once per run: each say of this run, folded (say_key); the same
         # words again are not sent.
         self._said_keys: set[str] = set()
-        # Action lines that ran in this run, and the ones that had run when a
-        # done was refused: those are not run again (a check that cannot see
-        # a refresh or a sent message must not make the action happen twice).
-        self._ran_actions: list[str] = []
-        self._claimed: set[str] = set()
-        self._changes_at_claim: int | None = None  # the ring's change count when lines were claimed
-        self._said_since_act = False  # a say ran after the last action that ran: the report
-        self._turn_acted = False  # an action line ran this turn
+        # Action lines that ran in this run, as the model is told them after
+        # a refused done (typed text as its size only), and the action lines
+        # of the last turn whose done was refused: the same lines written
+        # again around a second refused done end the run.
+        self._ran_shown: list[str] = []
+        self._refused_actions: list[str] | None = None
+        self._said_since_act = False  # this turn said something after its last action: the report
         self.draw_budget = draw.DrawBudget()
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
@@ -1380,7 +1387,9 @@ class Brain:
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
-        if why := self._said_or_claimed(cmd):
+        if cmd.verb == "say" and say_key(cmd.args.get("text", "")) in self._said_keys:
+            # Words already said in this run are not sent again.
+            why = "already said in this task"
             self._not_run(cmd)
             if assessment is not None:
                 assessment.cancel()
@@ -1388,16 +1397,10 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
-            if cmd.verb == "say":
-                # The model already told the person: that counts as the report.
-                self._said_since_act = True
-                self.confirmed.append(f"say ({len(cmd.args['text'])} chars, skipped: {why})")
-                self.feedback.append("You already said that to the user in this task; it was not said again.")
-                self.print(f"  SKIPPED say: {len(cmd.args['text'])} chars, {why}")
-            else:
-                self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
-                self.confirmed.append(f"{cmd.as_written} (skipped: {why})")
-                self.print(f"  SKIPPED {cmd.verb}: {why}")
+            self._said_since_act = True  # the model already told the person: that counts as the report
+            self.confirmed.append(f"say ({len(cmd.args['text'])} chars, skipped: {why})")
+            self.feedback.append("You already said that to the user in this task; it was not said again.")
+            self.print(f"  SKIPPED say: {len(cmd.args['text'])} chars, {why}")
             self._log("repeat_skipped", verb=cmd.verb, reason=why)
             self._finish_timing(timing)
             return
@@ -1542,9 +1545,8 @@ class Brain:
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
-                self._ran_actions.append(cmd.as_written)
+                self._ran_shown.append(shown_line(cmd))
                 self._said_since_act = False
-                self._turn_acted = True
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
@@ -2073,60 +2075,36 @@ class Brain:
         done", and every further turn would only say the answer again."""
         return "say" in self._turn_verbs and not self._run_verbs & MUTATING
 
-    def _said_or_claimed(self, cmd: Command) -> str | None:
-        """Why this line is skipped as a repeat across turns, if it is: words
-        already said in this run, or an action that had already run when the
-        model wrote a done the check refused."""
-        if cmd.verb == "say" and say_key(cmd.args.get("text", "")) in self._said_keys:
-            return "already said in this task"
-        if cmd.verb in MUTATING and cmd.as_written in self._claimed:
-            return "it already ran before done was written"
-        return None
-
-    def _moved_since_claim(self) -> bool:
-        """The screen changed since the lines that ran were claimed (counted, not timed: see _settle)."""
-        now = getattr(self.ring, "changes", None)
-        return self._changes_at_claim is not None and now is not None and now > self._changes_at_claim
-
-    def _done_refused(self, turn: int, result: RunResult, summary: str, why: str) -> bool:
-        """A done the check refused, after the run acted. True ends the run
-        unverified: the model already reported it to the person (a say after
-        the last action), or it wrote done again without doing anything new.
-        Otherwise the next turn is told not to run the same lines again: they
-        did run, and a refresh or a sent message can look like nothing."""
-        if not self._ran_actions:
+    def _done_refused(self, turn: int, result: RunResult, summary: str, why: str, changes0: int | None) -> bool:
+        """A done the check refused, in a run that acted. True ends the run
+        unverified: the model said its report in this turn, after its last
+        action (the person heard it; another turn would do it and say it
+        again), or this turn wrote the same action lines as the last turn
+        whose done was refused, on a screen that changed (an identical step
+        runs at most twice around refused checks; on an unchanged screen the
+        repeat guard stops it as stuck, _after_repeat). Otherwise the next turn is told what already ran;
+        nothing is skipped for it (a wizard's Next, a form's Tab run again)."""
+        if not self._ran_shown:
             return False
+        # Counted, not timed, as in _after_repeat.
+        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
         ended = None
         if self._said_since_act:
             ended = "told the user"
-        elif self._claimed and not self._turn_acted and self._repeat_blocked and not self._moved_since_claim():
-            # The model wrote the lines that had already run once more, and
-            # the screen has not changed since: the repeat guard's outcome,
-            # one copy sooner. On a screen that changed (a refresh, a wizard's
-            # Next) it is not stuck: the run ends unverified below.
-            result.status = "stuck"
-            again = "; ".join(self._repeat_blocked)
-            result.error = f"skipped the same actions written again after done was refused: {again}"[:300]
-            self._log("done_check", ok=False, reason=why, ended="stuck", turn=turn)
-            self.print(f"stuck: the same actions again after done was refused ({why})")
-            return True
-        elif self._claimed and not self._turn_acted:
-            ended = "wrote done again without a new action"
-            if self._repeat_blocked:
-                ended = "wrote the same actions again"
+        elif self._refused_actions is not None and self._turn_actions == self._refused_actions and moved:
+            ended = "wrote the same actions again"
         if ended is not None:
             result.status, result.summary = "unverified", summary
-            result.error = f"model said done and {ended}, but {why}; not tried again, so no action runs twice"
+            result.error = f"model said done and {ended}, but {why}; not tried again"
             self._log("done_check", ok=False, reason=why, ended=ended, turn=turn)
             self.print(f"done not confirmed ({why}); ended: the model {ended}")
             return True
-        self._claimed.update(self._ran_actions)
-        self._changes_at_claim = getattr(self.ring, "changes", None)
-        ran = "; ".join(dict.fromkeys(self._ran_actions))
+        self._refused_actions = list(self._turn_actions)
+        ran = "; ".join(dict.fromkeys(self._ran_shown))
         self.feedback.append(
-            f"These lines already ran and will not run again: {ran}. If they did what the task asks and the "
-            "screen just cannot show it (a refresh, a sent message), write done alone. Otherwise do something "
-            "different."
+            f"These lines already ran: {ran}. The check could not confirm the task is done. Do not run them "
+            "again unless the screen shows they did not take effect or more of the same step is really needed. "
+            "If the work is finished, say so and write done."
         )
         return False
 
@@ -2499,7 +2477,7 @@ class Brain:
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
-            self._turn_acted = False
+            self._said_since_act = False  # a report is a say in the turn of its done
             self._turn_actions, self._repeat_blocked = [], []
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
@@ -2616,7 +2594,9 @@ class Brain:
                         "effect. If the task was already complete before it, reply with done alone; "
                         "otherwise try another way."
                     )
-                    if self._done_refused(turn, result, summary, "its last action changed nothing on screen"):
+                    if self._done_refused(
+                        turn, result, summary, "its last action changed nothing on screen", changes0
+                    ):
                         break
                     if self._after_repeat(changes0, result):
                         break
@@ -2640,7 +2620,7 @@ class Brain:
                     break
                 if p is not None and p < self.cfg.done_threshold:
                     if not self.cfg.dry_run and self._done_refused(
-                        turn, result, summary, f"step_done p={p:.2f} < {self.cfg.done_threshold}"
+                        turn, result, summary, f"step_done p={p:.2f} < {self.cfg.done_threshold}", changes0
                     ):
                         result.verified_p = p
                         break
