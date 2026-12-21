@@ -378,6 +378,8 @@ class Session:
         # `persona`); only the app that started the brain sets one.
         self.persona = None
         self.phone_apps = None
+        self.open_in = False
+        self.headset = False
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -528,6 +530,14 @@ class Session:
         self.phone_apps = phone_apps_from(data.get("phone_apps"))
         if self.phone_apps:
             log(f"session {self.id}: the client is a phone with {len(self.phone_apps)} apps")
+        # The client runs `open "..." in "App"` (an Elsewhere host since 2026-12-21).
+        self.open_in = data.get("open_in") is True
+        if self.open_in:
+            log(f"session {self.id}: the client opens things in a named app")
+        # The client hands `headset "<action>"` lines to the user's headset.
+        self.headset = data.get("headset_actions") is True
+        if self.headset:
+            log(f"session {self.id}: the client takes headset actions")
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -1082,6 +1092,8 @@ class Session:
                 persona=self.persona,
                 room=planning and not guide and bool(self.room),
                 phone_apps=None if self.local else self.phone_apps,
+                open_in=not self.local and self.open_in,
+                headset=not self.local and self.headset,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":

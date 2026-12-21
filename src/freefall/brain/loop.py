@@ -237,6 +237,12 @@ class BrainConfig:
     # The client is an Android phone with these launcher apps (session.create
     # `phone_apps`): the prompt says so and opens them by name.
     phone_apps: tuple[str, ...] | None = None
+    # The client runs `open "..." in "App"` (session.create `open_in`, an
+    # Elsewhere host): the prompt teaches it (prompt.open_in_section).
+    open_in: bool = False
+    # The client hands `headset "<action>"` lines to the user's headset
+    # (session.create `headset_actions`): the prompt teaches them.
+    headset: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -1853,6 +1859,8 @@ class Brain:
             persona=self.cfg.persona,
             room=self.cfg.room,
             phone_apps=self.cfg.phone_apps,
+            open_in=self.cfg.open_in,
+            headset=self.cfg.headset,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(

@@ -142,6 +142,52 @@ OPEN_COMMAND_LINE = (
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
 
+# `open "..." in "App"` (session.create `open_in`, sent by an Elsewhere host):
+# the user named the app, so it is that app or nothing. Taught only to a client
+# that says it runs the form; an older one would refuse the line.
+OPEN_IN_LINE = 'open "netflix.com" in "Chrome" (open a web address or a folder in the app the user named, and only in it)\n'
+OPEN_LINES_PLAIN = (
+    'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
+    'open "Name"               (open an app or folder, or switch to an app)\n'
+)
+
+
+def open_in_section(platform: str) -> str:
+    """The rules of `open ... in` for the planner: the named app wins, a
+    missing app is said plainly, and another computer is never acted for."""
+    system = {"macos": "Mac", "windows": "Windows PC", "linux": "Linux computer"}.get(platform, "computer")
+    return (
+        "\nOpening in a named app:\n"
+        '- When the user names the app ("open Netflix on Chrome", "in Firefox", "with Edge"), write '
+        'open "<address>" in "<App>" with the app they named: never the default browser and never another app. '
+        "Write the site's address (netflix.com), not its name.\n"
+        "- If that line fails (the app is not on this computer), do not open it any other way: say in one short "
+        "line that the app is not on this computer and that you can use the default browser instead, then done.\n"
+        f"- This is the user's {system}. If they name a different computer or system (\"on my Windows PC\" while "
+        f"this is a Mac), do nothing here: say in one short line that the request reached the {system} and that "
+        "they can focus the other computer and ask again, then done.\n"
+    )
+
+
+# `headset "<action>" ["<what>"]` (session.create `headset_actions`, sent by an
+# Elsewhere host): what the user asks of the headset itself goes to the
+# headset, and never to the computer as keys or a screen lock.
+HEADSET_LINE = 'headset "action" "what"   (an action on the user\'s headset itself, never this computer; see below)\n'
+HEADSET_SECTION = (
+    "\nThe user's headset (they wear a mixed reality headset and see this computer's windows in their room):\n"
+    "- Requests about the windows in their room, Travel Mode or their workspace are for the headset, never for "
+    'this computer. Write headset "<action>" with one of these actions, then one short say line, then done:\n'
+    '  lock ("lock this window here", "leave this window here"), unlock ("unlock this screen"), travel_on ("enable '
+    'Travel Mode", "bring my workspace with me"), travel_off ("disable Travel Mode"), bring_unlocked ("bring my '
+    'unlocked windows over here"), bring_window ("bring my office window here"), list_locked ("what windows have I '
+    'left in my office?", "show me my locked windows"), recenter ("recenter my workspace").\n'
+    '- Add a second quoted word only when the user names a window or place: headset "bring_window" "office", '
+    'headset "lock" "Chrome". Leave it out for "this window": the headset knows which one they mean.\n'
+    "- These never touch this computer: never lock its screen (never win+l, ctrl+cmd+q or a lock menu), never move "
+    "or close its windows for them, never type or click for them.\n"
+)
+
+
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.
 BACKGROUND_HINT = (
@@ -367,6 +413,8 @@ def system_prompt(
     persona: tuple[str, str] | None = None,
     room: bool = False,
     phone_apps: tuple[str, ...] | None = None,
+    open_in: bool = False,
+    headset: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -392,6 +440,11 @@ def system_prompt(
     phone_apps: the client is an Android phone with these launcher apps
     (session.create `phone_apps`): `open "Name"` opens them, and the prompt
     says it is a phone (phone_section).
+    open_in: the client runs `open "..." in "App"` (session.create `open_in`):
+    the line and its rules (open_in_section) are in the prompt, and on a
+    computer that is not a Mac the plain open lines too.
+    headset: the client hands `headset "<action>"` lines to the user's
+    headset (session.create `headset_actions`): the line and HEADSET_SECTION.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -405,6 +458,14 @@ def system_prompt(
     if phone_apps and not guide:
         prompt = prompt.replace("wait MS ", PHONE_OPEN_LINE + "wait MS ", 1)
     phone = phone_section(phone_apps, guide) if phone_apps else ""
+    opening = ""
+    if open_in and app_client and not guide:
+        plain = "" if (platform == "macos" or phone_apps) else OPEN_LINES_PLAIN
+        prompt = prompt.replace("wait MS ", plain + OPEN_IN_LINE + "wait MS ", 1)
+        opening = open_in_section(platform)
+    if headset and app_client and not guide:
+        prompt = prompt.replace("wait MS ", HEADSET_LINE + "wait MS ", 1)
+        opening += HEADSET_SECTION
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":
@@ -416,7 +477,7 @@ def system_prompt(
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + phone + _language_hint(language) + who
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + phone + _language_hint(language) + who
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + phone + opening + _language_hint(language) + who
 
 
 def build_context(

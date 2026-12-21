@@ -11,6 +11,10 @@ One command per line; a line is executed as soon as its newline arrives.
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
     open "Safari" | open "Downloads"  (open or bring forward an app, or open a
                                        folder; the client resolves the name)
+    open "netflix.com" in "Chrome"    (open an address or folder in the app
+                                       named, never another; args text, app)
+    headset "lock" ["office"]          (an action on the user's headset, never
+                                       the computer: the client hands it on)
     copy X Y W H        (copy that part of the screenshot to the clipboard as
                          an image; the brain crops the frame, the client only
                          puts the picture on the clipboard)
@@ -65,6 +69,7 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    "headset",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -113,6 +118,15 @@ MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
 MAX_OPEN_CHARS = 200
+MAX_OPEN_APP_CHARS = 64
+# headset "<action>" ["<what>"]: what an Elsewhere headset does itself (windows
+# locked in place, Travel Mode, the workspace). Never sent as input to the computer.
+HEADSET_ACTIONS = ("lock", "unlock", "travel_on", "travel_off", "bring_unlocked", "bring_window", "list_locked", "recenter")
+MAX_HEADSET_WHAT_CHARS = 80
+_QUOTED = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+_HEADSET = re.compile(rf"^{_QUOTED}(?:\s+{_QUOTED})?\s*$", re.S)
+# open "target" in "App" (also `with`, `using`): two quoted strings, escapes kept for _unquote.
+_OPEN_IN = re.compile(r"""^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s+(in|with|using)\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*$""", re.I | re.S)
 MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
@@ -413,6 +427,29 @@ def parse_line(
 
     if verb in INK_VERBS:
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
+
+    if verb == "headset":
+        found = _HEADSET.match(rest)
+        if not found:
+            return bad('headset needs an action and maybe what: headset "lock" "office"')
+        action = _unquote(found.group(1)).strip().lower()
+        what = _unquote(found.group(2)).strip() if found.group(2) else ""
+        if action not in HEADSET_ACTIONS:
+            return bad(f"headset action must be one of: {', '.join(HEADSET_ACTIONS)}")
+        if len(what) > MAX_HEADSET_WHAT_CHARS or not what.isprintable():
+            return bad(f"headset's what must be at most {MAX_HEADSET_WHAT_CHARS} printable chars")
+        return Command(verb, {"action": action, "what": what or None}, raw, index)
+
+    if verb == "open" and (pair := _OPEN_IN.match(rest)):
+        # open "netflix.com" in "Chrome": the app the user named, never another.
+        text, app = _unquote(pair.group(1)), _unquote(pair.group(3))
+        if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
+            return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
+        if not (app.strip() and len(app) <= MAX_OPEN_APP_CHARS and app.isprintable()) or any(c in app for c in '/\\:'):
+            return bad(f'open ... in needs an app name (1-{MAX_OPEN_APP_CHARS} printable chars, no path): open "netflix.com" in "Chrome"')
+        if error := link_error(text):
+            return bad(error)
+        return Command(verb, {"text": text, "app": app}, raw, index)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
