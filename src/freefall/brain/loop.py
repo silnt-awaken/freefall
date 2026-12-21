@@ -105,6 +105,12 @@ RETARGET_POLL_S = 0.05
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
 
+def say_key(text: str) -> str:
+    """A say line folded for comparison: case, punctuation and spacing aside,
+    "I refreshed your feed." and "i refreshed your feed" are the same words."""
+    return " ".join("".join(c if c.isalnum() else " " for c in text.casefold()).split())
+
+
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
@@ -525,6 +531,16 @@ class Brain:
         # Verbs of the whole run, kept the same way: a run that never wrote a
         # line that changes the computer has nothing on screen to verify.
         self._run_verbs: set[str] = set()
+        # Said once per run: each say of this run, folded (say_key); the same
+        # words again are not sent.
+        self._said_keys: set[str] = set()
+        # Action lines that ran in this run, and the ones that had run when a
+        # done was refused: those are not run again (a check that cannot see
+        # a refresh or a sent message must not make the action happen twice).
+        self._ran_actions: list[str] = []
+        self._claimed: set[str] = set()
+        self._said_since_act = False  # a say ran after the last action that ran: the report
+        self._turn_acted = False  # an action line ran this turn
         self.draw_budget = draw.DrawBudget()
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
@@ -1363,6 +1379,27 @@ class Brain:
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
+        if why := self._said_or_claimed(cmd):
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", why))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["repeat_skipped"] = True
+            if cmd.verb == "say":
+                # The model already told the person: that counts as the report.
+                self._said_since_act = True
+                self.confirmed.append(f"say ({len(cmd.args['text'])} chars, skipped: {why})")
+                self.feedback.append("You already said that to the user in this task; it was not said again.")
+                self.print(f"  SKIPPED say: {len(cmd.args['text'])} chars, {why}")
+            else:
+                self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
+                self.confirmed.append(f"{cmd.as_written} (skipped: {why})")
+                self.print(f"  SKIPPED {cmd.verb}: {why}")
+            self._log("repeat_skipped", verb=cmd.verb, reason=why)
+            self._finish_timing(timing)
+            return
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -1387,6 +1424,8 @@ class Brain:
         elif cmd.verb == "say":
             self.print(f"say: {len(cmd.args['text'])} chars")
             self.said.append(cmd.args["text"])
+            self._said_keys.add(say_key(cmd.args["text"]))
+            self._said_since_act = True
         elif cmd.verb in ("answer", "el_answer"):
             self.print(f"answer: {len(cmd.args['text'])} chars")
             self.said.append(cmd.args["text"])
@@ -1502,6 +1541,9 @@ class Brain:
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
+                self._ran_actions.append(cmd.as_written)
+                self._said_since_act = False
+                self._turn_acted = True
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
@@ -2030,6 +2072,44 @@ class Brain:
         done", and every further turn would only say the answer again."""
         return "say" in self._turn_verbs and not self._run_verbs & MUTATING
 
+    def _said_or_claimed(self, cmd: Command) -> str | None:
+        """Why this line is skipped as a repeat across turns, if it is: words
+        already said in this run, or an action that had already run when the
+        model wrote a done the check refused."""
+        if cmd.verb == "say" and say_key(cmd.args.get("text", "")) in self._said_keys:
+            return "already said in this task"
+        if cmd.verb in MUTATING and cmd.as_written in self._claimed:
+            return "it already ran before done was written"
+        return None
+
+    def _done_refused(self, turn: int, result: RunResult, summary: str, why: str) -> bool:
+        """A done the check refused, after the run acted. True ends the run
+        unverified: the model already reported it to the person (a say after
+        the last action), or it wrote done again without doing anything new.
+        Otherwise the next turn is told not to run the same lines again: they
+        did run, and a refresh or a sent message can look like nothing."""
+        if not self._ran_actions:
+            return False
+        ended = None
+        if self._said_since_act:
+            ended = "told the user"
+        elif self._claimed and not self._turn_acted:
+            ended = "wrote done again without a new action"
+        if ended is not None:
+            result.status, result.summary = "unverified", summary
+            result.error = f"model said done and {ended}, but {why}; not tried again, so no action runs twice"
+            self._log("done_check", ok=False, reason=why, ended=ended, turn=turn)
+            self.print(f"done not confirmed ({why}); ended: the model {ended}")
+            return True
+        self._claimed.update(self._ran_actions)
+        ran = "; ".join(dict.fromkeys(self._ran_actions))
+        self.feedback.append(
+            f"These lines already ran and will not run again: {ran}. If they did what the task asks and the "
+            "screen just cannot show it (a refresh, a sent message), write done alone. Otherwise do something "
+            "different."
+        )
+        return False
+
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
         turns ran these same actions and this turn is starting a third copy."""
@@ -2399,6 +2479,7 @@ class Brain:
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
+            self._turn_acted = False
             self._turn_actions, self._repeat_blocked = [], []
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
@@ -2515,6 +2596,8 @@ class Brain:
                         "effect. If the task was already complete before it, reply with done alone; "
                         "otherwise try another way."
                     )
+                    if self._done_refused(turn, result, summary, "its last action changed nothing on screen"):
+                        break
                     if self._after_repeat(changes0, result):
                         break
                     if turn < self.cfg.max_turns:
@@ -2536,6 +2619,11 @@ class Brain:
                     )
                     break
                 if p is not None and p < self.cfg.done_threshold:
+                    if not self.cfg.dry_run and self._done_refused(
+                        turn, result, summary, f"step_done p={p:.2f} < {self.cfg.done_threshold}"
+                    ):
+                        result.verified_p = p
+                        break
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
