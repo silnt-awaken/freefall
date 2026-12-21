@@ -200,6 +200,9 @@ class BrainConfig:
     # The name and manner the client's app gives the agent (session.create
     # `persona`, prompt.persona_from); None: it is Freefall.
     persona: tuple[str, str] | None = None
+    # This task has a room note (session.create's app sent room.set): the
+    # persona's line about the room is in the prompt (prompt.PERSONA_ROOM).
+    room: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
@@ -1785,6 +1788,7 @@ class Brain:
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
             persona=self.cfg.persona,
+            room=self.cfg.room,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(

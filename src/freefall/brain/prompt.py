@@ -263,6 +263,15 @@ Who you are to the user: {name}. {about}
 - Never call yourself Freefall, an AI model or anyone's assistant, and never name the model or company behind you. Asked who you are, you are {name}.
 """
 
+# With a room note (server/session.py room_hint: the app's view of the user's
+# computers, their windows and the panels around them) the persona knows the
+# room. One plain line, only while there is a note.
+PERSONA_ROOM = (
+    "- You know the user's room from the room note: their computers, the windows on each and the panels "
+    "around them. Asked where something is, say which computer it is on. When two windows fit a request "
+    "equally well, ask which one; otherwise take the one used last.\n"
+)
+
 PERSONA_ANSWER = """- When the user only asks you something or chats (who you are, what you can do, a joke, something you know or can see on the screen) and nothing has to be done on the computer, answer with one say "..." line and then done "answered". Do not touch the computer for that.
 """
 
@@ -284,11 +293,13 @@ def persona_from(data) -> tuple[str, str] | None:
     return name, plain_note(about)
 
 
-def _persona_prompt(persona: tuple[str, str] | None, guide: bool) -> str:
+def _persona_prompt(persona: tuple[str, str] | None, guide: bool, room: bool = False) -> str:
     if not persona:
         return ""
     name, about = persona
     who = PERSONA_WHO.format(name=name, about=about).replace(f"{name}. \n", f"{name}.\n")
+    if room:
+        who += PERSONA_ROOM
     return who if guide else who + PERSONA_ANSWER
 
 
@@ -304,6 +315,7 @@ def system_prompt(
     draw: bool = True,
     draw_visible: bool = False,
     persona: tuple[str, str] | None = None,
+    room: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -324,12 +336,14 @@ def system_prompt(
     `draw.visible`): the prompt says which marks are the model's own.
     persona: (name, about) from session.create (persona_from): the agent is
     called that instead of Freefall and answers questions aloud as it.
+    room: this task has a room note (room.set): the persona gets PERSONA_ROOM.
+    Nothing changes without a persona.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
     if persona:
         prompt = prompt.replace("You are Freefall", f"You are {persona[0]}", 1)
-    who = _persona_prompt(persona, guide)
+    who = _persona_prompt(persona, guide, room)
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
