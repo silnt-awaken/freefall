@@ -414,6 +414,12 @@ class Session:
         # request (room.set): held in this session only, replaced by the next
         # one, never written anywhere; it reaches only the planner prompt.
         self.room = ""
+        # The app that started the brain carries hand-offs (session.create
+        # `hand`): a request may go on to another computer of the room note
+        # (`hand "Name" "request"`, prompt.HAND_PROMPT). `handed`: the current
+        # request was itself handed over by one, so it is never handed on.
+        self.hand = False
+        self.handed = False
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -540,6 +546,11 @@ class Session:
             log(f"session {self.id}: the client takes headset actions")
         if data.get("app_notes") is False:
             self.app_notes = False
+        hand = data.get("hand", False)
+        if not isinstance(hand, bool):
+            raise ValueError("invalid hand")
+        # Like the persona: kept only from the app that started the brain.
+        self.hand = hand and self.owner
         await self.emit(
             "session.created",
             session=self.id,
@@ -555,6 +566,8 @@ class Session:
             **({"routines": True} if "routines" in self.capabilities else {}),
             # This brain takes room.set (an app checks for it before sending one).
             room=True,
+            # It offers `hand` (and takes `handed`) to an app that said `hand`.
+            hand=True,
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -840,6 +853,7 @@ class Session:
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
+                self.handed = False  # spoken here: never handed over
                 early, self.early = self.early, None
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
@@ -850,6 +864,13 @@ class Session:
                 spoken = d.get("spoken", False)
                 if not isinstance(spoken, bool) or (spoken and replay):
                     raise ValueError("invalid spoken flag")
+                handed = d.get("handed", False)
+                if not isinstance(handed, bool) or (handed and (spoken or replay)):
+                    raise ValueError("invalid handed flag")
+                # Handed over by another computer's brain: the text is model
+                # text the person did not type, read as their request and
+                # nothing more; it is never handed on (no ping-pong).
+                self.handed = handed
                 required = d.get("routine_only", False)
                 if not isinstance(required, bool) or (
                     required and (replay or spoken or not routines.match(self.routines, d["text"], exact=True))
@@ -1091,6 +1112,7 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
                 persona=self.persona,
                 room=planning and not guide and bool(self.room),
+                hand=planning and not guide and not self.local and self.hand and bool(self.room) and not self.handed,
                 phone_apps=None if self.local else self.phone_apps,
                 open_in=not self.local and self.open_in,
                 headset=not self.local and self.headset,

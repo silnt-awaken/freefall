@@ -497,6 +497,8 @@ class SessionBrain(Brain):
         return el
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        if self.refuses_hand(cmd, timing, assessment):
+            return  # not offered for this request (or handed already): no command id, the run goes on
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
@@ -552,6 +554,7 @@ class SessionBrain(Brain):
             return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
+            self._handed = None  # the client did not take the hand-off: the run does not end on it
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")

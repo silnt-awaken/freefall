@@ -7,6 +7,9 @@ One command per line; a line is executed as soon as its newline arrives.
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
     hold mouse [left|right|middle] | release mouse
     inspect X Y W H     say "short spoken reply"                done "summary"
+    hand "Computer" "request"   (hand the request to another computer in the
+                                 room note; offered only by the session, it
+                                 ends the run like done)
     task add "..." | task activate ID | task done ID | note "..."
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
     open "Safari" | open "Downloads"  (open or bring forward an app, or open a
@@ -70,6 +73,7 @@ VERBS = {
     "ink",
     "copy",
     "headset",
+    "hand",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -128,6 +132,11 @@ _HEADSET = re.compile(rf"^{_QUOTED}(?:\s+{_QUOTED})?\s*$", re.S)
 # open "target" in "App" (also `with`, `using`): two quoted strings, escapes kept for _unquote.
 _OPEN_IN = re.compile(r"""^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s+(in|with|using)\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*$""", re.I | re.S)
 MAX_LABEL_CHARS = 120
+# `hand "Computer" "request"` (the hand-off, see `hand_args`): the computer's
+# name as the room note spells it, and the request as typed text, within
+# what the client takes (the headset's names, its typed-text limit).
+MAX_HAND_NAME_CHARS = 40
+MAX_HAND_TEXT_CHARS = 500
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
 
@@ -270,6 +279,42 @@ def _unterminated_quote(text: str) -> bool:
             return False
         i += 1
     return True
+
+
+def _quoted_end(text: str) -> int:
+    """Index just past the quoted string that opens `text`; -1 when none."""
+    if not text or text[0] not in "\"'":
+        return -1
+    i = 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == text[0]:
+            return i + 1
+        i += 1
+    return -1
+
+
+def hand_args(rest: str) -> tuple[str, str] | str:
+    """The two quoted strings of `hand "Computer" "request"`, cleaned: the
+    name's whitespace collapsed, both printable and within their limits.
+    Returns the reason as a str when the line is not that."""
+    rest = rest.strip()
+    first = _quoted_end(rest)
+    if first < 0:
+        return 'hand needs two quoted strings: hand "Computer" "request"'
+    tail = rest[first:].strip()
+    second = _quoted_end(tail)
+    if second < 0 or tail[second:].strip():
+        return 'hand needs two quoted strings: hand "Computer" "request"'
+    name = " ".join(_unquote(rest[:first]).split())
+    text = _unquote(tail[:second]).strip()
+    if not (name and len(name) <= MAX_HAND_NAME_CHARS and name.isprintable()):
+        return f"hand needs the computer's name as the room note spells it (1-{MAX_HAND_NAME_CHARS} printable chars)"
+    if not (text and len(text) <= MAX_HAND_TEXT_CHARS and text.isprintable()):
+        return f"hand needs the request on one line (1-{MAX_HAND_TEXT_CHARS} printable chars)"
+    return name, text
 
 
 def _clean(line: str) -> str:
@@ -450,6 +495,15 @@ def parse_line(
         if error := link_error(text):
             return bad(error)
         return Command(verb, {"text": text, "app": app}, raw, index)
+
+    if verb == "hand":
+        got = hand_args(rest)
+        if isinstance(got, str):
+            # "Hand the file to..." is prose, not a command.
+            return None if verb_word[0].isupper() else bad(got)
+        name, text = got
+        # The line as sent on: one canonical shape the client parses.
+        return Command("hand", {"to": name, "text": text}, f"hand {quote(name)} {quote(text)}", index, source=raw)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
