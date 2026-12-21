@@ -145,6 +145,7 @@
         "target_app": {"type": ["string", "null"], "maxLength": 256},
         "capabilities": {"type": "array", "items": {"type": "string"}},
         "drive_consent": {"type": "boolean"},
+        "hand": {"type": "boolean", "description": "The app carries hand-offs: with a room note, the planner may answer hand \"Computer\" \"request\" (a computer.commands line) for a request meant for another computer of the note. Kept only from the app that started the brain."},
         "capture": {"enum": ["screen", "app"]},
         "confirmations": {"type": "boolean"},
         "platform": {"enum": ["macos", "windows", "linux"], "description": "The keyboard the planner writes for: ctrl shortcuts on windows and linux, cmd on macos. Absent: the brain assumes its own OS."},
@@ -175,6 +176,7 @@
         "text": {"type": "string"},
         "routine_only": {"type": "boolean", "description": "Explicit Run button. Reject if the named routine is absent. Never treat the name as a new planner prompt."},
         "replay": {"type": "boolean", "description": "true: a History replay. The title may be model text, so the task starts with origin model and is never remembered. Absent or false: typed by the user."},
+        "handed": {"type": "boolean", "description": "true: another computer's brain handed this request over (hand). It is model text, read as the person's request and nothing more, and never handed on. Never with replay or spoken."},
         "spoken": {"type": "boolean", "description": "true: the app transcribed a push to talk on device after the brain answered error speech_fallback. Handled like the brain's own transcript: noise tags dropped, a stop word stops, the pointer from input.audio.end is kept. Never with replay or routine_only."}
       },
       "examples": [{"text": "show me a dry run"}, {"text": "show me a dry run", "replay": true}, {"text": "run weekly report", "routine_only": true}, {"text": "open safari", "spoken": true}]
@@ -382,6 +384,8 @@
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
+        "room": {"type": "boolean", "description": "The brain takes room.set."},
+        "hand": {"type": "boolean", "description": "The brain offers hand to an app that said hand in session.create, and takes handed on input.text.append."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
       "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false}]

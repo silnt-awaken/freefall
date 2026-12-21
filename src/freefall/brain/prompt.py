@@ -278,6 +278,20 @@ PERSONA_ROOM = (
     "equally well, ask which one; otherwise take the one used last.\n"
 )
 
+# The hand-off (session.create `hand`, server/session.py): with a room note,
+# a request meant for another computer in it goes there instead of being
+# refused. Only while the app offers it, there is a note, and this request
+# was not itself handed over (a handed request is never handed on).
+HAND_PROMPT = """
+Handing a request to another computer:
+hand "Computer name" "the request"
+- Use it when the request is for another computer in the room note (it names that computer, or what it asks for is only there) and the note says that computer is connected with voice on. Do not refuse such a request: hand it over.
+- The name is the computer's name exactly as the room note spells it. Never the computer this request goes to.
+- The request is one plain line that stands on its own, as if the user had said it to that computer.
+- You may say one short line first (say "..."). hand ends your work here: write nothing after it, and do not also write done.
+- When the other computer is not connected, or its voice is off, say so instead and end with done.
+"""
+
 PERSONA_ANSWER = """- When the user only asks you something or chats (who you are, what you can do, a joke, something you know or can see on the screen) and nothing has to be done on the computer, answer with one say "..." line and then done "answered". Do not touch the computer for that.
 """
 
@@ -322,6 +336,7 @@ def system_prompt(
     draw_visible: bool = False,
     persona: tuple[str, str] | None = None,
     room: bool = False,
+    hand: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -344,6 +359,8 @@ def system_prompt(
     called that instead of Freefall and answers questions aloud as it.
     room: this task has a room note (room.set): the persona gets PERSONA_ROOM.
     Nothing changes without a persona.
+    hand: this request may be handed to another computer in the room note
+    (HAND_PROMPT; never in Guide mode).
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -365,7 +382,8 @@ def system_prompt(
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language) + who
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language) + who
+    handing = HAND_PROMPT if hand else ""
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language) + who + handing
 
 
 def build_context(

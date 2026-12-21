@@ -189,6 +189,15 @@ def _line_shape(raw: str) -> str:
     return f"{fields['verb']} line, {fields['chars']} chars"
 
 
+_HAND_LINE = re.compile(r"(?im)^[\s\-*•>`\d.)]*hand\b.*$")
+
+
+def _hand_lines_shaped(reply: str) -> str:
+    """A reply as the run log keeps it: a hand line names a computer and
+    carries the user's request, so it is kept as its shape only."""
+    return _HAND_LINE.sub(lambda m: _line_shape(m.group(0).strip()), reply)
+
+
 @dataclass
 class BrainConfig:
     max_turns: int = 6
@@ -232,6 +241,11 @@ class BrainConfig:
     # This task has a room note (session.create's app sent room.set): the
     # persona's line about the room is in the prompt (prompt.PERSONA_ROOM).
     room: bool = False
+    # The request may be handed to another computer in the room note (`hand
+    # "Name" "request"`, prompt.HAND_PROMPT): the app said it carries
+    # hand-offs, this task has a room note and was not itself handed over
+    # (server/session.py). Off: a hand line is refused here with feedback.
+    hand: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
@@ -509,6 +523,9 @@ class Brain:
         self.takeovers = 0
         self.task_from_partial = False
         self._done_summary: str | None = None
+        # A `hand` line that went out: (computer name, request). Ends the run
+        # like done, with no check: the other computer does the work.
+        self._handed: tuple[str, str] | None = None
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
@@ -806,6 +823,30 @@ class Brain:
         self.feedback.append(f"{cmd.as_written} not drawn: {why}")
         self.print(f"  NOT DRAWN {cmd.raw}: {why}")
         self._log("draw_refused", line=cmd.raw, reason=why)
+        self._finish_timing(timing)
+        return True
+
+    def refuses_hand(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> bool:
+        """Check a hand line once. True: refused here (not offered for this
+        request, or this run already handed one), with feedback; no command
+        id, the run goes on. Logged by size only: the line names a computer
+        and carries the user's request."""
+        if cmd.verb != "hand":
+            return False
+        timing.extra["hand_checked"] = True
+        if self.cfg.hand and self._handed is None:
+            return False
+        why = "already handed over in this task" if self._handed is not None else "no other computer can take this request"
+        if assessment is not None:
+            assessment.cancel()
+        self._not_run(cmd)
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        timing.extra["soft"] = True
+        self.confirmed.append(f"hand (not handed: {why})")
+        self.feedback.append(f"Your hand line was not used: {why}. Do the request here, or say you cannot.")
+        self.print(f"  NOT HANDED: {why}")
+        self._log("hand_refused", to_chars=len(cmd.args["to"]), text_chars=len(cmd.args["text"]), reason=why)
         self._finish_timing(timing)
         return True
 
@@ -1365,6 +1406,8 @@ class Brain:
             return
         self._turn_verbs.add(cmd.verb)
         self._run_verbs.add(cmd.verb)
+        if "hand_checked" not in timing.extra and self.refuses_hand(cmd, timing, assessment):
+            return  # before Guide's refusal, which logs the line: a hand line is logged by size only
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -1437,6 +1480,9 @@ class Brain:
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
             self._done_summary = cmd.args["text"] or "done"
+        elif cmd.verb == "hand":
+            self._handed = (cmd.args["to"], cmd.args["text"])
+            self.print(f"hand: {len(cmd.args['to'])}-char name, {len(cmd.args['text'])}-char request")
 
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
@@ -1849,6 +1895,7 @@ class Brain:
             draw_visible=self.cfg.draw_visible,
             persona=self.cfg.persona,
             room=self.cfg.room,
+            hand=self.cfg.hand and not self.cfg.guide and self._handed is None,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -1931,23 +1978,26 @@ class Brain:
                     continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
+                # A hand line carries the user's request: its shape only, in the timings and the log.
+                shown = _line_shape(p.raw) if p.verb == "hand" else p.raw
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
-                    command=p.raw,
+                    command=shown,
                     frame_t=obs_t,
                     request_t=request_t,
                     headers_t=headers_t,
                     line_start_t=ls if ls is not None else now,
                     line_done_t=now,
                 )
-                self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
+                self.print(f"cmd {turn}.{n_cmds}  {shown}")
                 context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
                 plan = self._plan(p)
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment, plan))
-                if p.verb == "done":
+                if p.verb in ("done", "hand"):
+                    # hand ends the turn like done: nothing after it runs.
                     done_queued = True
 
         guard = StreamGuard()
@@ -2038,7 +2088,7 @@ class Brain:
             "turn_done",
             turn=turn,
             commands=n_cmds,
-            text="".join(text_parts),
+            text=_hand_lines_shaped("".join(text_parts)),
             prose=parser.prose[-5:],
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
@@ -2559,6 +2609,13 @@ class Brain:
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            if self._handed is not None:
+                # Handed to another computer: that one does the work, so there
+                # is nothing to check on this screen. Sizes only in the log.
+                to, text = self._handed
+                result.status, result.summary = "done", "handed to another computer"
+                self._log("handed", turn=turn, to_chars=len(to), text_chars=len(text))
                 break
             if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
                 # Answered (or nothing more to look at): the user acts next.
