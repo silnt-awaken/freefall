@@ -407,7 +407,9 @@ def compatible(swift: str, types: set[str] | None) -> bool:
 
 def test_swift_declares_the_same_events():
     names = swift_event_names(swift_source())
-    assert names[C2B] == set(events(C2B))
+    # Events only another client sends (x-client: the Elsewhere host) are not the Mac app's.
+    others = {event for schema in DEFS.values() if "x-client" in schema for event in schema["x-events"]}
+    assert names[C2B] == set(events(C2B)) - others
     assert names[B2C] == set(events(B2C))
 
 

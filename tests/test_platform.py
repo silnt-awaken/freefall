@@ -158,6 +158,22 @@ def test_a_phone_client_is_told_its_apps_and_opens_them_by_name():
     assert '"Tinder"' in guide and "open an app on the phone" not in guide
 
 
+def test_a_phones_apps_are_replaced_while_the_session_runs():
+    async def run(first, then):
+        s = Session(Config(provider="fake", decider="fake"))
+        try:
+            await s.create({"mode": "dry-run", "modes": ["dry-run"], **({"phone_apps": first} if first else {})})
+            await s.receive(json.dumps({"type": "phone_apps.set", "data": {"apps": then}}))
+            return s.phone_apps
+        finally:
+            s.tasks.close()
+
+    assert asyncio.run(run(["X"], ["Signal", "X"])) == ("Signal", "X")
+    # Nothing to replace on a computer, and an empty or bad list keeps the old one.
+    assert asyncio.run(run(None, ["Signal"])) is None
+    assert asyncio.run(run(["X"], [])) == ("X",)
+
+
 def test_session_create_reads_the_phones_apps():
     async def create(**extra):
         s = Session(Config(provider="fake", decider="fake"))

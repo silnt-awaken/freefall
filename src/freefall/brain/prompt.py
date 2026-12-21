@@ -152,10 +152,26 @@ OPEN_LINES_PLAIN = (
 )
 
 
-def open_in_section(platform: str) -> str:
+def system_name(platform: str, phone: bool = False) -> str:
+    """What the user calls the device the client runs on. A phone's client says
+    platform "linux" (the closest of the three): its app list tells it apart."""
+    if phone:
+        return "Android phone"
+    return {"macos": "Mac", "windows": "Windows PC", "linux": "Linux computer"}.get(platform, "computer")
+
+
+def open_in_section(platform: str, phone: bool = False, hand: bool = False) -> str:
     """The rules of `open ... in` for the planner: the named app wins, a
-    missing app is said plainly, and another computer is never acted for."""
-    system = {"macos": "Mac", "windows": "Windows PC", "linux": "Linux computer"}.get(platform, "computer")
+    missing app is said plainly, and another computer is never acted for.
+    hand: HAND_PROMPT says what to do about another computer instead."""
+    system = system_name(platform, phone)
+    other = (
+        f"- This is the user's {system}. If the request is for another computer, hand it over (see below).\n"
+        if hand
+        else f"- This is the user's {system}. If they name a different computer or system (\"on my Windows PC\" while "
+        f"this is a Mac), do nothing here: say in one short line that the request reached the {system} and that "
+        "they can focus the other computer and ask again, then done.\n"
+    )
     return (
         "\nOpening in a named app:\n"
         '- When the user names the app ("open Netflix on Chrome", "in Firefox", "with Edge"), write '
@@ -163,9 +179,7 @@ def open_in_section(platform: str) -> str:
         "Write the site's address (netflix.com), not its name.\n"
         "- If that line fails (the app is not on this computer), do not open it any other way: say in one short "
         "line that the app is not on this computer and that you can use the default browser instead, then done.\n"
-        f"- This is the user's {system}. If they name a different computer or system (\"on my Windows PC\" while "
-        f"this is a Mac), do nothing here: say in one short line that the request reached the {system} and that "
-        "they can focus the other computer and ask again, then done.\n"
+        + other
     )
 
 
@@ -375,7 +389,7 @@ PERSONA_ROOM = (
 HAND_PROMPT = """
 Handing a request to another computer:
 hand "Computer name" "the request"
-- Use it when the request is for another computer in the room note (it names that computer, or what it asks for is only there) and the note says that computer is connected with voice on. Do not refuse such a request: hand it over.
+- Use it when the request is for another computer in the room note (it names that computer, or what it asks for is only there) and the note says that computer is connected with voice on. Do not refuse such a request, and never tell the user to focus the other computer: hand it over. A phone in the note counts as a computer ("on my phone").
 - The name is the computer's name exactly as the room note spells it. Never the computer this request goes to.
 - The request is one plain line that stands on its own, as if the user had said it to that computer.
 - You may say one short line first (say "..."). hand ends your work here: write nothing after it, and do not also write done.
@@ -467,6 +481,8 @@ def system_prompt(
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
     if persona:
         prompt = prompt.replace("You are Freefall", f"You are {persona[0]}", 1)
+    if phone_apps:
+        prompt = prompt.replace("a Linux computer", "an Android phone", 1)
     who = _persona_prompt(persona, guide, room)
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
@@ -479,7 +495,7 @@ def system_prompt(
     if open_in and app_client and not guide:
         plain = "" if (platform == "macos" or phone_apps) else OPEN_LINES_PLAIN
         prompt = prompt.replace("wait MS ", plain + OPEN_IN_LINE + "wait MS ", 1)
-        opening = open_in_section(platform)
+        opening = open_in_section(platform, bool(phone_apps), hand)
     if headset and app_client and not guide:
         prompt = prompt.replace("wait MS ", HEADSET_LINE + "wait MS ", 1)
         opening += HEADSET_SECTION

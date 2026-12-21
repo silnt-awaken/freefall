@@ -78,6 +78,23 @@ def test_headset_lines_parse_and_are_taught_only_to_a_client_that_takes_them():
     assert "headset \"action\"" not in system_prompt(platform="windows", app_client=True, headset=True, guide=True)
 
 
+def test_the_hand_off_replaces_the_advice_to_focus_the_other_computer():
+    # The two rules never stand side by side, or the model may take the old one.
+    old = system_prompt(platform="windows", app_client=True, open_in=True, headset=True)
+    assert "they can focus the other computer and ask again" in old
+    p = system_prompt(platform="windows", app_client=True, open_in=True, headset=True, room=True, hand=True)
+    assert "they can focus the other computer and ask again" not in p
+    assert "hand it over (see below)" in p and 'hand "Computer name" "the request"' in p
+
+
+def test_a_phone_is_never_called_a_linux_computer():
+    # "open X on my phone", said to the phone, is for the phone.
+    for extra in ({}, {"headset": True, "room": True, "hand": True}):
+        p = system_prompt(platform="linux", app_client=True, open_in=True, phone_apps=("X",), **extra)
+        assert "This is the user's Android phone" in p and "Linux computer" not in p
+    assert "This is the user's Linux computer" in system_prompt(platform="linux", app_client=True, open_in=True)
+
+
 def test_session_create_reads_headset_actions():
     async def create(**extra):
         s = Session(Config(provider="fake", decider="fake"))

@@ -568,6 +568,8 @@ class Session:
             room=True,
             # It offers `hand` (and takes `handed`) to an app that said `hand`.
             hand=True,
+            # This brain takes phone_apps.set (an app was installed or removed).
+            phone_apps_set=True,
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -939,6 +941,13 @@ class Session:
                     raise ValueError("invalid room")
                 if self.owner:
                     self.room = text.strip()
+            case "phone_apps.set":
+                # A phone's app list again, checked as in session.create. Only
+                # a client that is a phone has one to replace.
+                apps = phone_apps_from(d.get("apps"))
+                if self.phone_apps and apps:
+                    self.phone_apps = apps
+                    log(f"session {self.id}: the phone has {len(apps)} apps now")
             case "answer.insert":
                 await self.insert_answer(d.get("text"))
             case "draw.event":

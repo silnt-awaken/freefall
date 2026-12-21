@@ -73,7 +73,7 @@
         "type": {"enum": [
           "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
-          "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
+          "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "room.set", "phone_apps.set", "answer.insert", "draw.event", "routines.set",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
           "live.state", "live.transcript", "live.activity", "ax.query"
@@ -98,6 +98,8 @@
         {"if": {"properties": {"type": {"const": "ax.result"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AXResult"}}}},
         {"if": {"properties": {"type": {"const": "ax.elements"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AXElements"}}}},
         {"if": {"properties": {"type": {"const": "memory.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/MemorySet"}}}},
+        {"if": {"properties": {"type": {"const": "room.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/RoomSet"}}}},
+        {"if": {"properties": {"type": {"const": "phone_apps.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/PhoneAppsSet"}}}},
         {"if": {"properties": {"type": {"const": "routines.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/RoutinesSet"}}}},
         {"if": {"properties": {"type": {"const": "answer.insert"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AnswerInsert"}}}},
         {"if": {"properties": {"type": {"const": "draw.event"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/DrawEvent"}}}},
@@ -225,6 +227,20 @@
       "type": "object", "required": ["text"], "additionalProperties": false,
       "properties": {"text": {"type": "string", "maxLength": 2000}},
       "examples": [{"text": "Stated preferences: I use Arc"}, {"text": ""}]
+    },
+    "RoomSet": {
+      "x-events": ["room.set"], "x-direction": "client-to-brain", "x-client": "elsewhere",
+      "description": "What the app that started the brain knows of the user's room (their computers, the windows on each, the panels around them) as planner context for the request that follows. Kept in the session only, only from that app, fenced as untrusted, and left out of run logs. Empty clears it. Only to a brain that said room in session.created.",
+      "type": "object", "required": ["text"], "additionalProperties": false,
+      "properties": {"text": {"type": "string", "maxLength": 2000}},
+      "examples": [{"text": "Computer \"PC\" (Windows): connected, voice on."}, {"text": ""}]
+    },
+    "PhoneAppsSet": {
+      "x-events": ["phone_apps.set"], "x-direction": "client-to-brain", "x-client": "elsewhere",
+      "description": "A phone's launcher apps again, after one was installed or removed: replaces session.create phone_apps for the requests that follow. Ignored from a client that gave none there. Only to a brain that said phone_apps_set in session.created.",
+      "type": "object", "required": ["apps"], "additionalProperties": false,
+      "properties": {"apps": {"type": "array", "maxItems": 400, "items": {"type": "string", "minLength": 1, "maxLength": 80}}},
+      "examples": [{"apps": ["Chrome", "X"]}]
     },
     "AnswerInsert": {
       "x-events": ["answer.insert"], "x-direction": "client-to-brain",
@@ -389,6 +405,7 @@
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
         "room": {"type": "boolean", "description": "The brain takes room.set."},
         "hand": {"type": "boolean", "description": "The brain offers hand to an app that said hand in session.create, and takes handed on input.text.append."},
+        "phone_apps_set": {"type": "boolean", "description": "The brain takes phone_apps.set."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
       "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false}]
