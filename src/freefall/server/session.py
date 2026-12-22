@@ -1377,6 +1377,8 @@ class Session:
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
+                if result.trace:
+                    log(f"task {t.id} turns: {result.trace}")
                 await self.emit("error", code=result.status, message=message)
         except TimeoutError:
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))

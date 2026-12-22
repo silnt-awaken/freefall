@@ -242,3 +242,14 @@ def test_the_same_picture_is_not_asked_about_again():
     brain, _, _ = _live(OPENED, decider=decider, app_response_timeout_s=0.1)
     result = asyncio.run(brain.run("open X"))
     assert result.status == "unverified" and asked.count("step_done") == 1
+
+
+def test_a_run_that_does_not_finish_says_what_each_turn_tried_without_its_words():
+    brain, _, _ = _live(
+        ['type "Secret Plan"\nswipe up on Secret\n', "press f5\nclick 99999 10\n", 'press f6\ndone "Secret"\n'],
+        max_turns=3,
+    )
+    result = asyncio.run(brain.run("Secret task"))
+    assert result.status == "unverified"
+    # A rejected line is noted as the reply streams in, before the lines that run.
+    assert result.trace == "1: type, swipe (no command); 2: click (rejected), press; 3: press, done, check (0.10)"

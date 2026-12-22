@@ -382,6 +382,9 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
+    # What each turn tried and what became of it, for the log of a run that
+    # did not finish: verbs, outcomes and check answers, never a line's words.
+    trace: str = ""
 
 
 class Printer:
@@ -522,6 +525,8 @@ class Brain:
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
+        self._trace: dict[int, list[str]] = {}  # turn -> what it tried (RunResult.trace)
+        self._trace_turn = 0
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
@@ -1412,6 +1417,7 @@ class Brain:
         if self._stopping():
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
+            self._tried(cmd.verb, "interrupted")
             if assessment is not None:
                 assessment.cancel()
             return
@@ -1724,6 +1730,21 @@ class Brain:
 
     def _finish_timing(self, timing: ActionTiming) -> None:
         self.timings.append(timing)
+        x = timing.extra
+        what = (
+            "failed"
+            if x.get("error")
+            else "skipped"
+            if x.get("skipped") or x.get("repeat_skipped")
+            else "refused"
+            if x.get("verdict") == "deny"
+            else ""
+        )
+        self._tried(_line_fields(timing.command)["verb"], what)
+
+    def _tried(self, verb: str, what: str = "") -> None:
+        """One entry of the trace: a verb and what became of it."""
+        self._trace.setdefault(self._trace_turn, []).append(f"{verb} ({what})" if what else verb)
 
     def _task_cmd(self, cmd: Command) -> None:
         op = cmd.args["op"]
@@ -1988,6 +2009,7 @@ class Brain:
                     self.print(f"rejected: {_line_shape(p.raw)} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", **_line_fields(p.raw), reason=p.reason)
+                    self._tried(_line_fields(p.raw)["verb"], "rejected")
                     rejected = True
                     continue
                 n_cmds += 1
@@ -2121,6 +2143,9 @@ class Brain:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
+        if parser.prose:
+            # Lines that are no command: an unknown verb shows as its first word.
+            self._tried(_line_fields(parser.prose[-1])["verb"], "no command")
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         # The dispatcher may have stopped after the provider's last chunk.
@@ -2241,6 +2266,7 @@ class Brain:
             if answers and (answers[0].probability or 0) >= 0.6:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
+                self._tried("screen", "changed: planned again")
                 self.interrupt("needs_replan")
                 return
 
@@ -2428,6 +2454,7 @@ class Brain:
         if not answers or answers[0].probability is None:
             return None
         self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
+        self._tried("early check", f"{answers[0].probability:.2f}")
         return answers[0].probability
 
     async def _verify_reported_done(self, summary: str) -> tuple[float | None, str]:
@@ -2494,6 +2521,7 @@ class Brain:
             return None
         p = answers[0].probability
         self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
+        self._tried("check", f"{p:.2f}")
         return p
 
     # -------------------------------------------------------------------- run
@@ -2563,6 +2591,7 @@ class Brain:
                 self.print(f"stopped: {result.error}")
                 break
             turn += 1
+            self._trace_turn = turn
             early = None
             if (
                 self._turn_mutated
@@ -2769,6 +2798,7 @@ class Brain:
         if released:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")
         result.timings = self.timings
+        result.trace = "; ".join(f"{n}: {', '.join(tried)}" for n, tried in sorted(self._trace.items()))[:1200]
         for t in self.timings:
             self._log("timing", **t.to_dict())
         self._log(
