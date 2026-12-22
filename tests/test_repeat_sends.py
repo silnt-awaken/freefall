@@ -170,10 +170,19 @@ def test_a_drawing_is_the_answer_to_a_show_task():
     assert result.status == "done"
 
 
-def test_the_same_drawing_three_turns_running_is_stuck():
+@pytest.mark.parametrize(
+    ("said", "status", "turns"),
+    [
+        # Drawn, explained and done: what was asked for, so the first turn ends it.
+        ('say "Here is the engine."\ndone "Drew the engine."\n', "done", 1),
+        ('say "Here is the engine."\n', "stuck", 3),
+        ('done "Drew the engine."\n', "stuck", 3),
+    ],
+)
+def test_the_same_drawing_is_never_drawn_a_third_time(said, status, turns):
     """Live: circle, say and done, three turns in a row. A drawing changes the
     screen by itself, so that change does not excuse the repeat."""
-    script = 'circle 640 332 106 "Engine"\nsay "Here is the engine."\ndone "Drew the engine."\n'
+    script = 'circle 640 332 106 "Engine"\n' + said
     brain, _, _, _ = _brain(script, max_turns=6)
     ring, push = brain.ring, brain.ring.push
     run = brain.executor.execute
@@ -185,8 +194,9 @@ def test_the_same_drawing_three_turns_running_is_stuck():
 
     brain.executor.execute = execute
     result = asyncio.run(brain.run("draw a simple engine with circles"))
-    assert result.status == "stuck" and result.turns == 3
-    assert "circle 640 332 106" in result.error
+    assert (result.status, result.turns) == (status, turns)
+    if status == "stuck":
+        assert "circle 640 332 106" in result.error
 
 
 # Variants found in review: each sent again without
