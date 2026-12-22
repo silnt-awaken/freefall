@@ -124,7 +124,7 @@ MAX_POINT_CHARS = 200
 MAX_OPEN_CHARS = 200
 MAX_OPEN_APP_CHARS = 64
 # headset "<action>" ["<what>"]: what an Elsewhere headset does itself (windows
-# locked in place, Travel Mode, the workspace, the notifications it shows). Never sent as input to the computer.
+# locked in place, Travel Mode, the workspace, the notifications it shows, its checklist). Never sent as input to the computer.
 HEADSET_ACTIONS = (
     "lock",
     "unlock",
@@ -138,8 +138,17 @@ HEADSET_ACTIONS = (
     "clear_notices",
     "quiet_notices",
     "tell_notices",
+    "checklist_add",
+    "checklist_show",
+    "checklist_check",
+    "checklist_uncheck",
+    "checklist_remove",
+    "checklist_change",
+    "checklist_clear_done",
+    "checklist_trash",
+    "checklist_restore",
 )
-MAX_HEADSET_WHAT_CHARS = 80
+MAX_HEADSET_WHAT_CHARS = 200
 _QUOTED = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
 _HEADSET = re.compile(rf"^{_QUOTED}(?:\s+{_QUOTED})?\s*$", re.S)
 # open "target" in "App" (also `with`, `using`): two quoted strings, escapes kept for _unquote.

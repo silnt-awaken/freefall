@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 
 from freefall.brain.prompt import system_prompt
-from freefall.commands import Command, Rejected, parse_line
+from freefall.commands import HEADSET_ACTIONS, Command, Rejected, parse_line
 from freefall.config import Config
 from freefall.server.session import Session
 
@@ -70,9 +70,15 @@ def test_headset_lines_parse_and_are_taught_only_to_a_client_that_takes_them():
     assert parse_line('headset "bring_window" "office"').args == {"action": "bring_window", "what": "office"}
     assert parse_line('headset "read_notices" "Anna"').args == {"action": "read_notices", "what": "Anna"}
     assert parse_line("headset 'RECENTER'").args["action"] == "recenter"
-    for line in ('headset "lock_the_pc"', "headset", 'headset "lock" "a\\nb"', f'headset "lock" "{"x" * 81}"'):
+    for line in ('headset "lock_the_pc"', "headset", 'headset "lock" "a\\nb"', f'headset "lock" "{"x" * 201}"'):
         assert isinstance(parse_line(line), Rejected), line
+    # The checklist: a thing to do is longer than a window's name.
+    long = "x" * 200
+    assert parse_line(f'headset "checklist_add" "{long}"').args == {"action": "checklist_add", "what": long}
+    assert parse_line('headset "checklist_change" "milk -> oat milk"').args["what"] == "milk -> oat milk"
     p = system_prompt(platform="windows", app_client=True, headset=True)
+    for action in HEADSET_ACTIONS:
+        assert action in p, action
     assert 'headset "action" "what"' in p
     assert "never lock its screen (never win+l" in p
     assert "headset" not in system_prompt(platform="windows", app_client=True)

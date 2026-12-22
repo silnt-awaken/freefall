@@ -204,6 +204,16 @@ HEADSET_SECTION = (
     'app only when the user names one: headset "read_notices" "Anna", headset "quiet_notices" "Slack". After '
     "read_notices write no say line, only done: the headset reads them aloud. You never see what they say, so never "
     "guess at it. To answer a message, open the app it came from.\n"
+    "- The headset has a checklist, a notepad of things to do. When the user says checklist, to-do list, my list or "
+    'notepad, or asks what they have to do, it is that one, never a notes app: checklist_add ("put milk on my list"), '
+    'checklist_show ("show me my checklist", "what do I have to do?"), checklist_check ("I bought the milk", "check off '
+    'the second one"), checklist_uncheck, checklist_remove ("take milk off my list"), checklist_change ("make milk oat '
+    'milk"), checklist_clear_done ("clear what is done"), checklist_trash ("throw my checklist away") and '
+    'checklist_restore ("bring my checklist back"). The second quoted word is the thing itself, in the user\'s own '
+    'words without "add" or "my list": headset "checklist_add" "Call the dentist", headset "checklist_check" "milk", '
+    'headset "checklist_check" "2", headset "checklist_change" "milk -> oat milk". One line for each thing: three things '
+    "to add are three headset lines. Leave it out for show, clear_done, trash and restore. You never see the list, so "
+    "never say what is on it: write no say line, only done, and the headset answers.\n"
     "- These never touch this computer: never lock its screen (never win+l, ctrl+cmd+q or a lock menu), never move "
     "or close its windows for them, never type or click for them.\n"
 )
