@@ -850,6 +850,8 @@ class Session:
         elif took == "new":
             self.request_pointer = None
             self.handed = False
+            # No pictures came since the last task: wait for one of now.
+            self.fresh_after = self.clock.now()
             after = self._follow_after()
             self.follow_hint = after[1:3] if after else None
             try:
