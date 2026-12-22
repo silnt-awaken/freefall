@@ -16,6 +16,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, follow, instant
+from ..act.events import sync_held
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -23,6 +24,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
+from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT, persona_from, phone_apps_from, plain_note
 from ..commands import PIXELS
 from ..config import split_spec
@@ -306,10 +308,17 @@ def failure_message(result) -> str:
         text = f"Stopped after {result.turns} {unit} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
+    elif result.status == "stuck" and (result.error or "").startswith(REFUSED_STUCK):
+        # No model text in it: the reason only counts turns (public #1226).
+        text = (
+            "Stopped: every planned line was refused for several turns, so nothing ran "
+            "(for example a system shortcut, which Background and Private mode never send)"
+        )
     elif result.status == "stuck":
-        # The repeat guard's reason quotes the repeated lines, which can hold
+        # The repeat guard's error quotes the repeated lines, which can hold
         # text the model typed: never echoed to the overlay, History or log.
-        text = "Stopped: the same actions kept repeating without progress"
+        # Its stuck_reason is plain words with no typed text.
+        text = "Stopped: " + (getattr(result, "stuck_reason", "") or "the same actions kept repeating without progress")
     elif result.status == "stopped":
         text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
     else:
@@ -1323,7 +1332,7 @@ class Session:
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
-        sink.held.keys = list(self.state.get("held", []))
+        sync_held(sink.held, self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
@@ -1591,7 +1600,11 @@ class Session:
                             if self.guard_tripped() or self.stopping:
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
-                            b = self.planning = self.brain(planning=True)
+                            replayed, b = b, self.brain(planning=True)
+                            self.planning = b
+                            # What the routine sent still counts: the planner
+                            # asks before sending again (public #95).
+                            b.carry_sends(replayed)
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
@@ -1672,6 +1685,11 @@ class Session:
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
     }
+    # An instant scroll the app accepted, but the screen did not show it.
+    SCROLL_NOT_SEEN = {
+        "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
+        "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
+    }
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
@@ -1712,9 +1730,22 @@ class Session:
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
                 await b.raw(lines)
-            failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                ran = not failed and len(b.timings) >= len(lines)
+                # A scroll the client accepted can still move nothing (the
+                # point is over a part that does not scroll, or the app
+                # ignores the event): it is done only when the screen shows it.
+                moved = True
+                if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
+                    moved = await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
-            if failed or len(b.timings) < len(lines):
+            if ran and moved is not True:
+                self.stopped.add(t.id)
+                status = "no_change" if moved is False else "unchecked"
+                why = self.SCROLL_NOT_SEEN[status]
+                self.tasks.note(why, t.id)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+            elif not ran:
                 self.stopped.add(t.id)
                 why = (
                     failed[0].extra.get("error")

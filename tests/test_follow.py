@@ -276,7 +276,7 @@ def test_a_step_taken_back_while_it_was_weighed_is_not_asked_about():
     s.cmd_id = "c_1"
     gate = object.__new__(WireGate)
     gate.s, gate.held = s, set()
-    cmd, verdict = SimpleNamespace(raw="press return"), SimpleNamespace(reason="target is button Send")
+    cmd, verdict = SimpleNamespace(raw="press return"), SimpleNamespace(reason="target is button Send", force=False)
     s.planning = SimpleNamespace(interrupted=asyncio.Event())
     assert asyncio.run(gate.ask(cmd, verdict)) is True
     s.planning.interrupted.set()
