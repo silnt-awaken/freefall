@@ -253,3 +253,45 @@ def test_a_run_that_does_not_finish_says_what_each_turn_tried_without_its_words(
     assert result.status == "unverified"
     # A rejected line is noted as the reply streams in, before the lines that run.
     assert result.trace == "1: type, swipe (no command); 2: click (rejected), press; 3: press, done, check (0.10)"
+
+
+# "Go to my messages on X" (22 Dec): Jev, whose image input is experimental,
+# scored the open messages 0.02, and overruled the model's own done.
+
+
+def _jev_like(*ps):
+    decider = StepDone(*ps)
+    decider.images_experimental = True
+    return decider
+
+
+def test_a_done_the_planner_wrote_after_seeing_the_result_stands():
+    brain, provider, sent = _live(
+        ["click 10 10\n", 'say "Your messages are open."\ndone "messages open"\n'], decider=_jev_like(0.05)
+    )
+    result = asyncio.run(brain.run("go to my messages"))
+    assert result.status == "done" and result.verified_p == 0.05
+    assert len(provider.calls) == 2 and sent.count("click") == 1 and sent.count("say") == 1
+
+
+def test_a_report_in_the_turn_of_the_action_gets_one_more_look_and_is_said_once():
+    brain, provider, sent = _live(
+        [REPORT, 'say "Your feed is fresh now."\ndone "refreshed"\n'], decider=_jev_like(0.05)
+    )
+    result = asyncio.run(brain.run("refresh my X feed"))
+    assert result.status == "done" and len(provider.calls) == 2
+    assert sent.count("press f5") == 1 and brain.said == ["I refreshed your X home feed."]
+    assert "write done and nothing else" in _told(provider, 1)
+
+
+def test_a_model_that_repeats_its_action_in_the_second_look_ends_unverified():
+    brain, provider, sent = _live(REPORT, decider=_jev_like(0.05))
+    result = asyncio.run(brain.run("refresh my X feed"))
+    assert result.status == "unverified" and sent.count("press f5") == 2 and len(provider.calls) == 2
+
+
+def test_the_planner_does_not_overrule_the_client_about_the_app_in_front():
+    brain, provider, _ = _live(['open "X"\n', 'done "X is open"\n'], decider=_jev_like(0.9), max_turns=2)
+    brain.frontmost_app = lambda: "Elsewhere"
+    result = asyncio.run(brain.run("open X"))
+    assert result.status == "unverified"

@@ -48,6 +48,11 @@ def systemone_answers(questions, reply, backend, start):
 
 
 class JevDecider:
+    # TypeSafe calls image input experimental (docs.typesafe.ai/images): a low
+    # step_done about a screenshot does not overrule a planner that has seen
+    # the result itself (brain/loop.py, _planner_decides).
+    images_experimental = True
+
     def __init__(self, model="jev-latest", *, api_key=None, base_url="https://api.typesafe.ai/v1", openrouter=False):
         self.model = model
         self.api_key = api_key

@@ -527,6 +527,7 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self._trace: dict[int, list[str]] = {}  # turn -> what it tried (RunResult.trace)
         self._trace_turn = 0
+        self._confirm_turn = 0  # the turn in which the planner only looks whether its reported done holds
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
@@ -1447,8 +1448,10 @@ class Brain:
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
-        if cmd.verb == "say" and say_key(cmd.args.get("text", "")) in self._said_keys:
-            # Words already said in this run are not sent again.
+        confirming = self._confirm_turn == timing.turn and not self._turn_actions
+        if cmd.verb == "say" and (confirming or say_key(cmd.args.get("text", "")) in self._said_keys):
+            # Words already said in this run are not sent again, nor is a
+            # report said a second time in other words (_planner_decides).
             why = "already said in this task"
             self._not_run(cmd)
             if assessment is not None:
@@ -1633,7 +1636,12 @@ class Brain:
             self._not_run(cmd)
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
-            self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+            why = (
+                "the screen changed at that spot after your screenshot was taken, so nothing was clicked"
+                if res.error == "stale_target"
+                else res.error
+            )
+            self.feedback.append(f"{cmd.as_written} failed: {why}")
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
 
@@ -2164,6 +2172,14 @@ class Brain:
         done", and every further turn would only say the answer again."""
         return "say" in self._turn_verbs and not self._run_verbs & MUTATING
 
+    def _planner_decides(self) -> bool:
+        """The decider's answers about pictures are experimental, so a low
+        step_done is a doubt, not a verdict: the planner, which sees the same
+        screen, decides. Never against the client's own report that another
+        app is in front, and only in a run that acted."""
+        weak = bool(getattr(self.decider, "images_experimental", False))
+        return weak and not self.cfg.dry_run and not self._front_refused and bool(self._ran_shown)
+
     def _done_refused(self, turn: int, result: RunResult, summary: str, why: str, changes0: int | None) -> bool:
         """A done the check refused, in a run that acted. True ends the run
         unverified: the model said its report in this turn, after its last
@@ -2470,7 +2486,11 @@ class Brain:
         loop = asyncio.get_running_loop()
         looks, start = 1, loop.time()
         window = 2 * self.cfg.app_response_timeout_s
-        if self._ran_shown and self._said_since_act and not self.cfg.dry_run:
+        if self._planner_decides():
+            # It already saw the result (no action in this turn), or gets a
+            # look of its own next: no long wait for the decider.
+            window = self.cfg.app_response_timeout_s if self._turn_actions else 0.0
+        if self._ran_shown and self._said_since_act and not self.cfg.dry_run and window > 0:
             seen, last = self.ring.seq, False
             while p is not None and p < self.cfg.done_threshold and not last:
                 if self.killswitch.stopped or self.interrupted.is_set():
@@ -2759,6 +2779,28 @@ class Brain:
                     )
                     break
                 if p is not None and p < self.cfg.done_threshold:
+                    if self._planner_decides() and not self._turn_actions:
+                        # Nothing was done in this turn, so its screenshot
+                        # showed the result, and the planner called it done.
+                        result.status, result.summary = "done", summary
+                        self.print(f"done: the planner saw the result ({why_low})")
+                        self._log("done_by_planner", turn=turn, p=p)
+                        self._tried("done", "kept: the planner saw the result")
+                        break
+                    if self._planner_decides() and self._said_since_act and turn < self.cfg.max_turns:
+                        # Reported in the turn of the action, before the result
+                        # showed. One look instead of "it did not work".
+                        if not self._confirm_turn:
+                            self._confirm_turn = turn + 1
+                            self._refused_actions = list(self._turn_actions)
+                            ran = "; ".join(dict.fromkeys(self._ran_shown))
+                            self.feedback.append(
+                                f"These lines already ran: {ran}. You told the user it is done. Look at this new "
+                                "screenshot: if it is done, or its effect cannot be seen (a refresh, a copy), write "
+                                "done and nothing else. Only if it clearly did not work, go on."
+                            )
+                            self._done_summary = None
+                            continue
                     if not self.cfg.dry_run and self._done_refused(turn, result, summary, why_low, changes0):
                         result.verified_p = p
                         break
