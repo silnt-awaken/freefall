@@ -456,6 +456,8 @@ class Brain:
         # no done is judged from, a frame that arrived before the hold.
         self.frames_held = frames_held
         self._verify_held: str | None = None  # why the last done check was not judged
+        self._front_refused = False  # the last done check failed because the opened app was not in front
+        self._judged_changes = 0  # ring.changes at the last done check: more since then is a new picture
         self.frame_ready = frame_ready
         # Reads and activates the frontmost app (act/focus.py); the CLI sets
         # it in live mode. None: keyboard lines are never refocused.
@@ -2428,9 +2430,49 @@ class Brain:
         self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
         return answers[0].probability
 
+    async def _verify_reported_done(self, summary: str) -> tuple[float | None, str]:
+        """step_done for a done, and what to say about a low answer.
+
+        A refused done ends the run when the model already told the user it
+        is done (_done_refused), so one look must not decide it: the first
+        changed frame after `open` can be the start of the app's opening
+        animation, taken before the client reports the app in front. Here the
+        check looks again at each new picture, for twice the time an app gets
+        to react. Without a report the next turn is the second look."""
+        p = await self._verify_done(summary)
+        loop = asyncio.get_running_loop()
+        looks, start = 1, loop.time()
+        window = 2 * self.cfg.app_response_timeout_s
+        if self._ran_shown and self._said_since_act and not self.cfg.dry_run:
+            seen, last = self.ring.seq, False
+            while p is not None and p < self.cfg.done_threshold and not last:
+                if self.killswitch.stopped or self.interrupted.is_set():
+                    break
+                left = window - (loop.time() - start)
+                # In slices, so a stop is noticed when no frame comes.
+                await self.ring.wait_for(lambda f, s=seen: f.seq > s, max(0.0, min(left, 0.25)))
+                last = loop.time() - start >= window
+                seen = self.ring.seq
+                # The same picture gets the same answer: ask only about a new
+                # one, or once the client reports the opened app in front.
+                if not self._app_check() and (self._front_refused or self.ring.changes != self._judged_changes):
+                    p = await self._verify_done(summary)
+                    looks += 1
+        why = f"step_done p={p or 0.0:.2f} < {self.cfg.done_threshold}"
+        if self._front_refused:
+            why = "the opened app is not in front"
+        took = loop.time() - start
+        if looks > 1 or took >= window:
+            why += f" ({looks} looks in {took:.1f} s)"
+            self._log("done_looks", looks=looks, p=p, seconds=round(took, 2), front_refused=self._front_refused)
+        return p, why
+
     async def _verify_done(self, summary: str) -> float | None:
         # The caller settled: the done turn may have acted, judge the frame that shows it.
+        self._judged_changes = self.ring.changes
+        self._front_refused = False
         if why := self._app_check():
+            self._front_refused = True
             self.print(f"done refused: {why}")
             self._log("done_check", ok=False, reason=why)
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
@@ -2675,7 +2717,7 @@ class Brain:
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
-                p = await self._verify_done(summary) if self.cfg.verify_done else None
+                p, why_low = await self._verify_reported_done(summary) if self.cfg.verify_done else (None, "")
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
@@ -2688,9 +2730,7 @@ class Brain:
                     )
                     break
                 if p is not None and p < self.cfg.done_threshold:
-                    if not self.cfg.dry_run and self._done_refused(
-                        turn, result, summary, f"step_done p={p:.2f} < {self.cfg.done_threshold}", changes0
-                    ):
+                    if not self.cfg.dry_run and self._done_refused(turn, result, summary, why_low, changes0):
                         result.verified_p = p
                         break
                     # Verification already waited for the screen. Count this

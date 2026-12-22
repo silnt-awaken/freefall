@@ -16,7 +16,9 @@ import asyncio
 
 from freefall.decide.fake import FakeDecider
 
-from test_brain import _screen_moves_after_each_action, make
+from freefall.types import Frame
+
+from test_brain import DISPLAY, _screen_moves_after_each_action, make
 
 REPORT = 'press f5\nsay "I refreshed your X home feed."\ndone "refreshed the feed"\n'
 
@@ -39,8 +41,7 @@ def _live(script, p=0.1, decider=None, **cfg):
         script,
         decider=decider or FakeDecider({"risk": 0, "step_done": p}),
         dry_run=False,
-        app_response_timeout_s=0.01,
-        **{"max_turns": 10, "early_done_threshold": None, **cfg},
+        **{"app_response_timeout_s": 0.01, "max_turns": 10, "early_done_threshold": None, **cfg},
     )
     _screen_moves_after_each_action(brain)  # every action redraws the screen
     sent: list[str] = []
@@ -173,3 +174,71 @@ def test_the_skipped_say_is_logged_by_size_only():
     asyncio.run(brain.run("t"))
     # The planner trace ("cmd 1.1 ...") is the CLI's own; what this change prints is sizes only.
     assert lines and not [line for line in lines if "ecret" in line and not line.startswith("cmd ")]
+
+
+# The owner's phone (22 Dec): "open X on my phone". X opened, the model said
+# so and wrote done, and the one look the check took was the first frame of
+# the opening animation: "Sorry, that didn't work" over an open X.
+OPENED = 'open "X"\nsay "Opening X on your phone."\ndone "X is open"\n'
+
+
+def _after_the_first_look(brain, later):
+    """`later()` happens a moment after the first check of a done."""
+    look, looks = brain._verify_done, []
+
+    async def verify(summary):
+        p = await look(summary)
+        if not looks:
+            asyncio.get_running_loop().call_later(0.05, later)
+        looks.append(p)
+        return p
+
+    brain._verify_done = verify
+    return looks
+
+
+def _new_picture(brain):
+    brain.ring.push(Frame(b"\xff\xd8the app", 1280, 831, brain.clock.now(), display=DISPLAY))
+
+
+def test_an_app_still_opening_at_the_first_look_is_done_once_its_picture_comes():
+    brain, provider, sent = _live(OPENED, decider=StepDone(0.0, 0.9), app_response_timeout_s=0.2)
+    looks = _after_the_first_look(brain, lambda: _new_picture(brain))
+    result = asyncio.run(brain.run("open X"))
+    assert result.status == "done" and looks == [0.0, 0.9]
+    assert len(provider.calls) == 1 and sent.count("open") == 1 and sent.count("say") == 1
+
+
+def test_an_app_reported_in_front_a_moment_late_is_done():
+    # The client's report of the app in front comes after the first frame,
+    # and no new picture comes with it.
+    brain, provider, sent = _live(OPENED, p=0.9, app_response_timeout_s=0.2)
+    front = ["Elsewhere"]
+    brain.frontmost_app = lambda: front[0]
+    looks = _after_the_first_look(brain, lambda: front.__setitem__(0, "X"))
+    result = asyncio.run(brain.run("open X"))
+    assert result.status == "done" and looks == [0.0, 0.9] and len(provider.calls) == 1 and sent.count("open") == 1
+
+
+def test_an_app_that_never_comes_is_still_not_done():
+    brain, provider, sent = _live(OPENED, p=0.9, app_response_timeout_s=0.1)
+    brain.frontmost_app = lambda: "Elsewhere"
+    result = asyncio.run(brain.run("open X"))
+    assert result.status == "unverified" and result.verified_p == 0.0
+    assert "the opened app is not in front" in result.error and "told the user" in result.error
+    assert len(provider.calls) == 1 and sent.count("open") == 1
+
+
+def test_the_same_picture_is_not_asked_about_again():
+    decider = StepDone(0.0)
+    asked = []
+    decide = decider.decide
+
+    async def counted(questions, **kwargs):
+        asked.extend(q.name for q in questions)
+        return await decide(questions, **kwargs)
+
+    decider.decide = counted
+    brain, _, _ = _live(OPENED, decider=decider, app_response_timeout_s=0.1)
+    result = asyncio.run(brain.run("open X"))
+    assert result.status == "unverified" and asked.count("step_done") == 1
