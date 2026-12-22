@@ -11,6 +11,8 @@ session's business (`Session.follow`).
 - answer  a question or remark the assistant answers aloud, nothing stops
 - stop    end the task
 - new     nothing runs: a new request
+- about   nothing runs: a new request about a notification the assistant has just
+          spoken of (only then does the planner get that notification's text)
 - ignore  not for the assistant, or nothing to do about
 
 When in doubt it is `ignore`: the user can always say the assistant's name.
@@ -24,9 +26,9 @@ from dataclasses import dataclass, field
 
 from .types import Message
 
-KINDS = ("change", "add", "answer", "stop", "new", "ignore")
+KINDS = ("change", "add", "answer", "stop", "new", "about", "ignore")
 WORKING_KINDS = frozenset({"change", "add", "answer", "stop", "ignore"})
-IDLE_KINDS = frozenset({"new", "answer", "ignore"})
+IDLE_KINDS = frozenset({"new", "about", "answer", "ignore"})
 MAX_WORDS_CHARS = 500
 MAX_SAY_CHARS = 200
 SORT_TIMEOUT_S = 5.0
@@ -34,6 +36,7 @@ SORT_TIMEOUT_S = 5.0
 MAX_TOKENS = 400
 
 _BLOCK = re.compile(r"[<>`\x00-\x1f\x7f]+")
+_ABOUT = re.compile(r"\b(?:notifications?|messages?|e-?mails?|explain|repl(?:y|ies)|respond|write back)\b", re.IGNORECASE)
 _CORRECTION = re.compile(
     r"^(?:(?:oh|hey|ok|okay|um|uh|elsa|sorry)[\s,.!]+)*"
     r"(?:wait|hold on|hang on|no|nope|not that|don'?t|do not|never ?mind|actually|scratch that|instead|i meant|i mean)\b",
@@ -53,6 +56,10 @@ class Scene:
     outcome: str = ""  # how the last task ended, when nothing runs
     name: str = "the assistant"
     earlier: str = ""  # words heard just before that came to nothing: maybe the first half
+    spoke: str = ""  # what the app's voice said by itself since the last request
+    # (app, who or what) of the notifications it spoke of. Never their text: what
+    # was heard may be for someone else, so nothing is asked about them yet.
+    notices: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -97,8 +104,9 @@ def prompt(scene: Scene) -> str:
                 "something other than what the question asks about, use change.\n"
             )
     else:
+        did = "finished a request a moment ago" if scene.request else "said something to the user a moment ago"
         kinds = (
-            f"{who} finished a request a moment ago and does nothing now.\n"
+            f"{who} {did} and does nothing now.\n"
             f"new : a request or question for {who}, also one that only makes sense after the last request "
             '("no, the other one", "now close it", "what does it say?").\n'
             f"answer <short reply> : a friendly remark to {who} that needs no work at all, by name or plainly about "
@@ -106,6 +114,12 @@ def prompt(scene: Scene) -> str:
             f"ignore : not meant for {who}, or half a sentence, a mumble, talk with someone else, a film.\n\n"
             "When you are not fairly sure it is meant for the assistant, ignore.\n"
         )
+        if scene.notices:
+            kinds += (
+                f"about : {who} has just told the user of the notification below, and they ask or want something about it: "
+                'what it means, what to do, an answer to it, or to do what it says ("explain that", "is it urgent?", "tell '
+                'her I am on my way", "okay, do that"). Use about and not new whenever its text would be needed.\n'
+            )
     if scene.earlier:
         kinds += (
             "The words heard just before came to nothing. Only if they are plainly the first half of the same sentence by "
@@ -129,6 +143,10 @@ def context(words: str, scene: Scene) -> str:
         lines.append("Said last by the assistant: " + " / ".join(_plain(s, 200) for s in scene.said[-2:]))
     if scene.question:
         lines.append(f"Open question to the user: may I do this: {_plain(scene.question, 200)}?")
+    if scene.spoke:
+        lines.append(f"Said by the assistant just now: {_plain(scene.spoke, 300)}")
+    for app, title in scene.notices:
+        lines.append(f"Notification just spoken of: from {_plain(title, 120) or 'nobody named'} in {_plain(app, 60)}")
     if scene.outcome:
         lines.append(f"How it ended: {_plain(scene.outcome, 200)}")
     if scene.earlier:
@@ -150,7 +168,7 @@ def parse(reply: str, working: bool) -> Sorted | None:
         if kind not in (WORKING_KINDS if working else IDLE_KINDS):
             return None
         say = _plain(rest.strip().lstrip(":-").strip().strip('"“”'), MAX_SAY_CHARS)
-        if kind in ("stop", "new", "ignore"):
+        if kind in ("stop", "new", "about", "ignore"):
             say = ""
         if kind == "answer" and not say:
             return Sorted("ignore")
@@ -164,9 +182,11 @@ def opens_correction(words: str) -> bool:
 
 
 def by_rule(words: str, scene: Scene) -> Sorted:
-    """Without the model: only a plain correction of running work counts."""
+    """Without the model: only a plain correction of running work counts, her name, or a word for the notification."""
     if scene.working and _CORRECTION.match(words.strip()):
         return Sorted("change", by="rule")
+    if not scene.working and scene.notices and _ABOUT.search(words):
+        return Sorted("about", by="rule")
     named = scene.name and re.search(rf"\b{re.escape(scene.name)}\b", words, re.IGNORECASE)
     if named:
         return Sorted("add" if scene.working else "new", by="rule")
