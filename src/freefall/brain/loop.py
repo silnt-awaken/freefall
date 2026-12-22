@@ -13,7 +13,7 @@ import asyncio
 import re
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
 
@@ -78,6 +78,7 @@ RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({3
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
+HEARD_OUT_S = 8.0  # a run about to end waits this long at most for words of the user being sorted
 # A keyboard line after a terminal confirmation whose target app could not be
 # brought back to the front (issue #236): refused, nothing typed.
 TARGET_NOT_IN_FRONT = "target app is not in front; nothing was typed"
@@ -566,6 +567,13 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self.follows: list[str] = []  # what the user said while the run worked and meant it (follow)
+        self._follow_pending = False  # words no turn has been told yet
+        self._superseded = False  # the user changed their mind: what is refused or left of this turn is no failure
+        self._heard_done = asyncio.Event()
+        self._heard_done.set()
+        self._turns_from = 0  # the turn the last follow-up came in
+        self._run_start = 0.0
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -648,6 +656,59 @@ class Brain:
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self.task = text
+
+    def follow(self, words: str, change: bool, acknowledged: bool = False) -> None:
+        """What the user said while this run works, meant for it (server
+        session `input.follow.end`). `change`: what is being done is no longer
+        wanted, so the turn under way ends and the next one plans from the
+        screen. Else it is taken in at the next turn. Either way a `done` of a
+        turn that did not know the words does not end the run, and the run
+        gets its full turns and time again. `acknowledged`: a short reply to
+        the words was already said aloud."""
+        heard = " It was acknowledged aloud already: do not say so again." if acknowledged else ""
+        self.follows.append(words)
+        self.transcript.append(words)
+        # Verbatim, for the gate and the check of done as well as the planner.
+        self.task = f'{self.task}\nThen the user said, while you worked: "{words}"'
+        self._follow_pending = True
+        self._turns_from = self._trace_turn
+        self._run_start = self.clock.now()
+        if change:
+            self.feedback.append(
+                f'The user changed their mind while you worked: "{words}". What they said last counts where it differs '
+                "from before. Stop what no longer fits, keep what still helps, and put back only what is in the way. "
+                f"Look at the new screenshot and plan from there.{heard}"
+            )
+            self._superseded = True
+            self._done_summary = None
+            self.interrupt("follow")
+        else:
+            self.feedback.append(f'The user added while you worked: "{words}". Do this as well before you write done.{heard}')
+        self._log("follow", change=change, chars=len(words))
+
+    def hearing(self, on: bool) -> None:
+        """The user is being heard while the run works (server session): until
+        the words are sorted, the run does not end on a done, a question or a
+        hand-off of its own (`_heard_out`)."""
+        self._heard_done.clear() if on else self._heard_done.set()
+
+    async def _heard_out(self) -> bool:
+        """Waits, bounded, for words being heard. True when some came that
+        this turn did not know: it must not end the run."""
+        if not self._heard_done.is_set():
+            with suppress(TimeoutError):
+                async with asyncio.timeout(HEARD_OUT_S):
+                    await self._heard_done.wait()
+        if not self._follow_pending:
+            return False
+        self._done_summary = self._handed = None
+        return True
+
+    @property
+    def _turns_max(self) -> int:
+        """The last turn this run may take: cfg.max_turns, counted again from
+        the user's last follow-up."""
+        return self._turns_from + self.cfg.max_turns
 
     def _cursor_px(self, frame: Frame) -> tuple[int, int] | None:
         if not self.cursor or frame.display is None:
@@ -1899,7 +1960,7 @@ class Brain:
             task=self.task,
             frame=frame,
             turn=turn,
-            max_turns=self.cfg.max_turns,
+            max_turns=self._turns_max,
             held=self.executor.held.describe(),
             confirmed=self.confirmed,
             feedback=self.feedback,
@@ -1921,6 +1982,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
+        self._follow_pending = False
         images = list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
@@ -2569,7 +2631,7 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
-        start = self.clock.now()
+        self._run_start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
                 self.tasks.add(task, activate=True)
@@ -2588,12 +2650,12 @@ class Brain:
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
-        while turn < self.cfg.max_turns:
+        while turn < self._turns_max:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
-            if self.clock.now() - start > self.cfg.max_seconds:
+            if self.clock.now() - self._run_start > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
@@ -2605,7 +2667,10 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if self._superseded:
+                    self._superseded = False  # follow() already told the planner why
+                else:
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2646,7 +2711,7 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                if p is not None and p >= self.cfg.early_done_threshold and not self.follows:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
@@ -2713,6 +2778,16 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
+            ends = self._done_summary is not None or self._handed is not None or self._asked()
+            if self._follow_pending or (ends and await self._heard_out()):
+                # The user said something this turn did not know: its done, its
+                # question or its hand-off does not end the run.
+                self._done_summary = self._handed = None
+                await self._settle()
+                continue
+            if self.killswitch.stopped:  # stopped while the words were sorted
+                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
             if self._handed is not None:
                 # Handed to another computer: that one does the work, so there
                 # is nothing to check on this screen. Sizes only in the log.
@@ -2744,7 +2819,10 @@ class Brain:
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
-                if (self.cfg.verify_done or acted) and await self._settle():
+                unchanged = (self.cfg.verify_done or acted) and await self._settle()
+                if await self._heard_out():
+                    continue
+                if unchanged:
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
@@ -2760,13 +2838,15 @@ class Brain:
                         break
                     if self._after_repeat(changes0, result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if turn < self._turns_max:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
                 p, why_low = await self._verify_reported_done(summary) if self.cfg.verify_done else (None, "")
+                if await self._heard_out():
+                    continue
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
@@ -2787,7 +2867,7 @@ class Brain:
                         self._log("done_by_planner", turn=turn, p=p)
                         self._tried("done", "kept: the planner saw the result")
                         break
-                    if self._planner_decides() and self._said_since_act and turn < self.cfg.max_turns:
+                    if self._planner_decides() and self._said_since_act and turn < self._turns_max:
                         # Reported in the turn of the action, before the result
                         # showed. One look instead of "it did not work".
                         if not self._confirm_turn:
@@ -2808,7 +2888,7 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and turn < self._turns_max:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."

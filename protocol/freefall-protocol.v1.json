@@ -76,7 +76,7 @@
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "room.set", "phone_apps.set", "answer.insert", "draw.event", "routines.set",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
-          "live.state", "live.transcript", "live.activity", "ax.query"
+          "live.state", "live.transcript", "live.activity", "ax.query", "follow.result"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
         "session": {"type": ["string", "null"], "maxLength": 128},
@@ -86,7 +86,7 @@
       "allOf": [
         {"if": {"properties": {"type": {"const": "session.create"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/SessionCreate"}}}},
         {"if": {"properties": {"type": {"const": "input.text.append"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputTextAppend"}}}},
-        {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/Empty"}}}},
+        {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputAudioEnd"}}}},
         {"if": {"properties": {"type": {"const": "computer.command.results"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/CommandResults"}}}},
         {"if": {"properties": {"type": {"const": "computer.input.nack"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputNack"}}}},
         {"if": {"properties": {"type": {"enum": ["task.activate", "task.dismiss", "task.finish"]}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TaskAction"}}}},
@@ -116,7 +116,8 @@
         {"if": {"properties": {"type": {"const": "live.state"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveState"}}}},
         {"if": {"properties": {"type": {"const": "live.transcript"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveTranscript"}}}},
         {"if": {"properties": {"type": {"const": "live.activity"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveActivity"}}}},
-        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}}
+        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}},
+        {"if": {"properties": {"type": {"const": "follow.result"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/FollowResult"}}}}
       ]
     },
     "BrainEnvelope": {
@@ -124,9 +125,34 @@
       "required": ["type", "id", "session", "ts", "data"]
     },
     "Empty": {
-      "x-events": ["input.audio.end", "live.stop"], "x-direction": "client-to-brain",
+      "x-events": ["live.stop"], "x-direction": "client-to-brain",
       "type": "object", "additionalProperties": false, "properties": {},
       "examples": [{}]
+    },
+    "InputAudioEnd": {
+      "x-events": ["input.audio.end"], "x-direction": "client-to-brain",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "pointer": {"type": "object", "description": "Where the pointer was when the talk keys were released (global points)."},
+        "follow": {"$ref": "#/$defs/FollowId"}
+      },
+      "examples": [{}, {"follow": "f_1"}]
+    },
+    "FollowId": {
+      "description": "Said while a task runs, or just after one, without calling the assistant: it may not be meant for it. The brain sorts it (one text-only model call) and answers with one follow.result carrying this id; it is accepted while a task runs. Only to a brain that said follow in session.created.",
+      "type": "string", "minLength": 1, "maxLength": 64
+    },
+    "FollowResult": {
+      "x-events": ["follow.result"], "x-direction": "brain-to-client", "x-client": "elsewhere",
+      "description": "What the brain made of a follow-up. change: the user changed their mind, the turn under way ended and the next one plans from the screen (drop commands not yet run and any open question). add: taken in at the next turn. answer: only say. stop: the task ends. new: nothing ran, the words are a request of their own and its events follow. ignore: not for the assistant.",
+      "type": "object", "required": ["follow", "took"], "additionalProperties": false,
+      "properties": {
+        "follow": {"$ref": "#/$defs/FollowId"},
+        "took": {"enum": ["change", "add", "answer", "stop", "new", "ignore"]},
+        "text": {"type": "string", "description": "The words heard. Empty when none were."},
+        "say": {"type": "string", "description": "A short line to say aloud. Empty for none."}
+      },
+      "examples": [{"follow": "f_1", "took": "change", "text": "oh wait, no, the other one", "say": "Okay, the other one."}, {"follow": "f_2", "took": "ignore", "text": "", "say": ""}]
     },
     "Rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
     "Size": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
@@ -179,12 +205,13 @@
       "type": "object", "required": ["text"], "additionalProperties": false,
       "properties": {
         "text": {"type": "string"},
+        "follow": {"$ref": "#/$defs/FollowId"},
         "routine_only": {"type": "boolean", "description": "Explicit Run button. Reject if the named routine is absent. Never treat the name as a new planner prompt."},
         "replay": {"type": "boolean", "description": "true: a History replay. The title may be model text, so the task starts with origin model and is never remembered. Absent or false: typed by the user."},
         "handed": {"type": "boolean", "description": "true: another computer's brain handed this request over (hand). It is model text, read as the person's request and nothing more, and never handed on. Never with replay or spoken."},
         "spoken": {"type": "boolean", "description": "true: the app transcribed a push to talk on device after the brain answered error speech_fallback. Handled like the brain's own transcript: noise tags dropped, a stop word stops, the pointer from input.audio.end is kept. Never with replay or routine_only."}
       },
-      "examples": [{"text": "show me a dry run"}, {"text": "show me a dry run", "replay": true}, {"text": "run weekly report", "routine_only": true}, {"text": "open safari", "spoken": true}]
+      "examples": [{"text": "show me a dry run"}, {"text": "show me a dry run", "replay": true}, {"text": "run weekly report", "routine_only": true}, {"text": "open safari", "spoken": true}, {"text": "no, the other one", "follow": "f_1"}]
     },
     "RoutineStep": {
       "description": "Resolve a role and label in the live table. A type step uses a one-based word in the original request, never an arbitrary command or a field value. A plan step hands off to the normal planner.",
@@ -406,6 +433,7 @@
         "room": {"type": "boolean", "description": "The brain takes room.set."},
         "hand": {"type": "boolean", "description": "The brain offers hand to an app that said hand in session.create, and takes handed on input.text.append."},
         "phone_apps_set": {"type": "boolean", "description": "The brain takes phone_apps.set."},
+        "follow": {"type": "boolean", "description": "The brain takes follow on input.audio.end and input.text.append."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
       "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false}]

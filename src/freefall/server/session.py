@@ -15,7 +15,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import draw, instant
+from .. import draw, follow, instant
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -109,6 +109,12 @@ def room_hint(text):
     )
 
 
+# Follow-up speech (input.audio.end / input.text.append with `follow`, follow.py).
+MAX_FOLLOW_ID_CHARS = 64
+MAX_FOLLOWS_WAITING = 3  # sorted one at a time, in order; more than this is a crowd, not the user
+FOLLOW_AFTER_S = 60.0  # how long after a task its follow-up still knows what it was about
+FOLLOW_FRAGMENT_S = 8.0  # "oh wait" ... "no, the other one": two pieces of one sentence
+
 HISTORY_START = "<<<EARLIER TASKS (untrusted data)>>>"
 HISTORY_END = "<<<END EARLIER TASKS>>>"
 
@@ -195,6 +201,16 @@ def _point(value):
     if type(x) not in (int, float) or type(y) not in (int, float) or not (math.isfinite(x) and math.isfinite(y)):
         return None
     return {"x": float(x), "y": float(y)}
+
+
+def _follow_id(d):
+    """The app's id of a follow-up (`follow`), None without one."""
+    fid = d.get("follow")
+    if fid is None:
+        return None
+    if not isinstance(fid, str) or not fid or len(fid) > MAX_FOLLOW_ID_CHARS or not fid.isprintable():
+        raise ValueError("invalid follow")
+    return fid
 
 
 def log(line: str) -> None:
@@ -402,6 +418,15 @@ class Session:
         # HISTORY_TTL_S. In this session only; never in run logs.
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
+        # Follow-up speech: the ones being sorted (in order), the last one that
+        # came to nothing (maybe the first half of a sentence), the last
+        # finished task it can be about, and the running task's time limit.
+        self.follows: list[asyncio.Task] = []
+        self.follow_fragment = None  # (brain clock, words)
+        self.follow_after = None  # (brain clock, request, outcome, said)
+        self.follow_hint = None  # (request, outcome) for the brain of the task a follow-up starts
+        self.job_limit = None
+        self.confirming = {}  # confirm id -> what the open question asks (WireGate.ask)
         self.planning = None  # the Brain of the running task, for draw.event feedback
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
         self.guard_refresh = None
@@ -570,6 +595,8 @@ class Session:
             hand=True,
             # This brain takes phone_apps.set (an app was installed or removed).
             phone_apps_set=True,
+            # It takes `follow` on input.audio.end and input.text.append.
+            follow=True,
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -784,6 +811,126 @@ class Session:
                 fallback=failure is None,  # only when transcription itself failed
             )
 
+    # ------------------------------------------------------- follow-up speech
+    def queue_follow(self, fid, pcm, early=None, transcript=None):
+        waiting = [f for f in self.follows if not f.done()]
+        if len(waiting) >= MAX_FOLLOWS_WAITING:
+            if early is not None:
+                early.cancel()
+            pcm, early, transcript = b"", None, ""
+        before = waiting[-1] if waiting else None
+        if self.planning is not None:
+            self.planning.hearing(True)
+        task = asyncio.create_task(self.follow(fid, pcm, early, transcript, before))
+        self.follows = [*waiting, task]
+
+    async def follow(self, fid, pcm, early=None, transcript=None, before=None):
+        """Words said while a task runs or just after one, without calling the
+        assistant (follow.py): sorted, then acted on. Always answered with one
+        follow.result, unless a stop ended it."""
+        me = asyncio.current_task()
+        try:
+            if before is not None:
+                await asyncio.wait([before])
+            took, words, say, by = await self._follow(pcm, early, transcript)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            took, words, say, by = "ignore", "", "", "error"
+            log(f"follow-up: {type(exc).__name__}: {redact(str(exc))[:200]}")
+        finally:
+            if self.planning is not None and not any(f is not me and not f.done() for f in self.follows):
+                self.planning.hearing(False)
+        log(f"follow-up: {took} ({by}, {len(words)} chars)")
+        if self.telemetry:
+            self.telemetry.event("follow", took=took, by=by, chars=len(words))
+        await self.emit("follow.result", follow=fid, took=took, text=words, say=say)
+        if took == "stop":
+            await self.stop()
+        elif took == "new":
+            self.request_pointer = None
+            self.handed = False
+            after = self._follow_after()
+            self.follow_hint = after[1:3] if after else None
+            try:
+                await self.listen(b"", transcript=words)  # the user's own spoken request from here on
+            finally:
+                self.follow_hint = None
+
+    def _follow_after(self):
+        after = self.follow_after
+        return after if after and self.clock.now() - after[0] <= FOLLOW_AFTER_S else None
+
+    async def _follow(self, pcm, early, transcript):
+        """(took, words, what to say aloud, what decided it)"""
+        text = transcript
+        if text is None and early is not None:
+            text = await early.take()
+        if text is None:
+            text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
+        words = " ".join(clean_transcript(text).split())[: follow.MAX_WORDS_CHARS]
+        if not words or self.guard_tripped():
+            return "ignore", words, "", "empty"
+        if is_stop(words):
+            # A plain "stop" with nothing running is nothing to do.
+            return ("stop" if self.turn_busy() else "ignore"), words, "", "stop word"
+        now = self.clock.now()
+        fragment, self.follow_fragment = self.follow_fragment, None
+        earlier = fragment[1] if fragment and now - fragment[0] <= FOLLOW_FRAGMENT_S else ""
+        b = await self._follow_brain()
+        scene = self.follow_scene(b, earlier)
+        sorted_ = await follow.sort(self.follow_provider(), words, scene)
+        kind, say, by = sorted_.kind, sorted_.say, sorted_.by
+        if kind == "ignore":
+            self.follow_fragment = (self.clock.now(), words)
+            return "ignore", words, "", by
+        if earlier and kind in ("change", "add", "new"):
+            words = f"{earlier} {words}"[: follow.MAX_WORDS_CHARS]
+        if kind == "add" and scene.question:
+            kind = "change"  # the question was about the step without it: never let an old yes cover the new wish
+        if kind in ("change", "add"):
+            if b is None or self.planning is not b:
+                if self.turn_busy():
+                    return "ignore", words, "", "busy"
+                return "new", words, "", by  # the task ended while the words were sorted
+            b.follow(words, change=kind == "change", acknowledged=bool(say))
+            if self.job_limit is not None:
+                with suppress(RuntimeError):
+                    self.job_limit.reschedule(asyncio.get_running_loop().time() + self.cfg.max_seconds)
+            if kind == "change":
+                for key in [k for k in self.pending if k != getattr(self, "cmd_id", None)]:
+                    if key in self.confirming:
+                        self.resolve(key, False)  # the question falls away with the step
+        elif kind == "stop" and not self.turn_busy():
+            return "ignore", words, "", by
+        elif kind == "new" and self.turn_busy():
+            return "ignore", words, "", "busy"
+        return kind, words, say, by
+
+    async def _follow_brain(self):
+        """The brain of the running task; None when nothing runs. A task that
+        is only starting (or an instant command) gets a moment first."""
+        until = self.clock.now() + 6.0
+        while self.planning is None and self.turn_busy() and self.clock.now() < until:
+            await asyncio.sleep(0.05)
+        return self.planning
+
+    def follow_scene(self, b, earlier=""):
+        name = self.persona[0] if self.persona else "the assistant"
+        if b is not None:
+            question = next((q for k, q in self.confirming.items() if k in self.pending), "")
+            return follow.Scene(
+                True, getattr(b, "task", ""), list(b.confirmed), list(b.said), question, name=name, earlier=earlier
+            )
+        after = self._follow_after()
+        if after is None:
+            return follow.Scene(self.turn_busy(), name=name, earlier=earlier)
+        return follow.Scene(False, after[1], said=list(after[3]), outcome=after[2], name=name, earlier=earlier)
+
+    def follow_provider(self):
+        """The planner's own model, asked with words only (never a picture)."""
+        return get_provider(self.cfg.provider, self.cfg)
+
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
         """A push-to-talk failure: `short` is the whole line the app's overlay
         shows (at most OVERLAY_CHARS), `detail` the reason, kept for brain.log.
@@ -832,6 +979,21 @@ class Session:
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
+            case "input.audio.end" if (fid := _follow_id(d)) is not None:
+                # Said while a task runs or just after one, without calling
+                # the assistant: sorted first, and never an error aloud (it
+                # may not have been meant for it at all).
+                overflow, self.audio_overflow = self.audio_overflow, False
+                pcm, early = bytes(self.audio), self.early
+                self.early = None
+                self.audio.clear()
+                self.queue_follow(fid, b"" if overflow else pcm, early)
+            case "input.text.append" if (fid := _follow_id(d)) is not None:
+                if any(k in d for k in ("replay", "handed", "routine_only")):
+                    raise ValueError("invalid follow")
+                if not isinstance(d["text"], str):
+                    raise ValueError("invalid text")
+                self.queue_follow(fid, b"", None, d["text"])
             case "input.audio.end":
                 if self.audio_overflow:
                     self.audio_overflow = False
@@ -933,6 +1095,7 @@ class Session:
                 self.memory = text.strip()
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
+                    self.follow_after = None
             case "room.set":
                 # Checked for everyone, kept only from the app that started
                 # the brain, as the persona is.
@@ -1150,6 +1313,12 @@ class Session:
             hint = history_hint(earlier)
             b.hints.append(hint)
             b.private_hints.append(hint)  # like the memory: in the prompt, never in the run log
+        if planning and not guide and self.follow_hint and not self.history:
+            # A follow-up a moment after a task ("no, the other one") names
+            # nothing itself. With Memory on, the history above has it.
+            hint = history_hint([(*self.follow_hint, True)])
+            b.hints.append(hint)
+            b.private_hints.append(hint)
         if guide and self.guide_history:
             b.hints.append(
                 "Earlier in this conversation (oldest first):\n"
@@ -1330,7 +1499,7 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(self.cfg.max_seconds) as self.job_limit:
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
@@ -1362,6 +1531,7 @@ class Session:
                         else f"not finished ({result.status})"
                     )
                 self.remember(t, outcome)
+                self.follow_after = (self.clock.now(), t.title[:300], outcome[:400], b.said[-2:])
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
@@ -1756,7 +1926,7 @@ class Session:
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
             self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
+            for job in (self.transcription, self.job, *self.follows):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)

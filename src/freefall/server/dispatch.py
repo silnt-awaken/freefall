@@ -177,6 +177,7 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        s.confirming[key] = what
         approved = await s.request(
             key,
             "confirm.request",
@@ -186,6 +187,7 @@ class WireGate(SafetyGate):
             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
         )
+        s.confirming.pop(key, None)
         await s.label("Working")
         return approved is True
 
@@ -552,6 +554,8 @@ class SessionBrain(Brain):
             # the model gets the feedback line, nothing was acted on, the run
             # goes on. Interrupting here dropped the turn's `done` (public #938).
             return
+        if self._superseded and (error or timing.extra.get("verdict") == "deny"):
+            return  # the user changed their mind: the app dropped the line, or the open question fell away with it
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
             self._handed = None  # the client did not take the hand-off: the run does not end on it

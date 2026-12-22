@@ -410,7 +410,7 @@ def test_swift_declares_the_same_events():
     # Events only another client sends (x-client: the Elsewhere host) are not the Mac app's.
     others = {event for schema in DEFS.values() if "x-client" in schema for event in schema["x-events"]}
     assert names[C2B] == set(events(C2B)) - others
-    assert names[B2C] == set(events(B2C))
+    assert names[B2C] == set(events(B2C)) - others
 
 
 def test_swift_codable_fields_agree_with_the_spec():
