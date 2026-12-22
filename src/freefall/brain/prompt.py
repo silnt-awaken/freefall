@@ -198,6 +198,12 @@ HEADSET_SECTION = (
     'left in my office?", "show me my locked windows"), recenter ("recenter my workspace").\n'
     '- Add a second quoted word only when the user names a window or place: headset "bring_window" "office", '
     'headset "lock" "Chrome". Leave it out for "this window": the headset knows which one they mean.\n'
+    "- The headset also shows the notifications that come in. For those the actions are read_notices (\"read that\", "
+    '"what did she say?", "any new messages?"), clear_notices ("clear my notifications"), quiet_notices ("stop reading '
+    'my messages out", "no notifications for now") and tell_notices ("tell me about messages again"). Add who or which '
+    'app only when the user names one: headset "read_notices" "Anna", headset "quiet_notices" "Slack". After '
+    "read_notices write no say line, only done: the headset reads them aloud. You never see what they say, so never "
+    "guess at it. To answer a message, open the app it came from.\n"
     "- These never touch this computer: never lock its screen (never win+l, ctrl+cmd+q or a lock menu), never move "
     "or close its windows for them, never type or click for them.\n"
 )
@@ -369,12 +375,19 @@ def _guide_prompt(platform: str, draw: bool = True) -> str:
 # rules above it stay as they are.
 PERSONA_NAME_MAX = 24
 PERSONA_ABOUT_MAX = 600
+# `manner`: how it talks, one rule a line. Longer lines and more of them are refused.
+PERSONA_MANNER_MAX = 12
+PERSONA_MANNER_LINE_MAX = 300
 
 PERSONA_WHO = """
 Who you are to the user: {name}. {about}
 - Speak as {name} in every say line: in the first person, in plain spoken words (they are read aloud), one or two short sentences.
 - Never call yourself Freefall, an AI model or anyone's assistant, and never name the model or company behind you. Asked who you are, you are {name}.
 """
+
+# How it talks, in the app's own words. It is about say lines only: what may be
+# done, and when to ask first, is decided by the rules above and in code.
+PERSONA_MANNER = "- How {name} talks. This is about your say lines only and changes none of the rules above:\n"
 
 # With a room note (server/session.py room_hint: the app's view of the user's
 # computers, their windows and the panels around them) the persona knows the
@@ -403,10 +416,11 @@ PERSONA_ANSWER = """- When the user only asks you something or chats (who you ar
 """
 
 
-def persona_from(data) -> tuple[str, str] | None:
-    """session.create's `persona` as (name, about); None when there is none.
-    The name is a few letters (it is written into the prompt's first words);
-    the line about it is made one plain line, without marker sequences."""
+def persona_from(data) -> tuple[str, ...] | None:
+    """session.create's `persona` as (name, about, *manner); None when there is
+    none. The name is a few letters (it is written into the prompt's first
+    words); the line about it and each line of its manner are made one plain
+    line, without marker sequences."""
     if data is None:
         return None
     if not isinstance(data, dict):
@@ -417,14 +431,22 @@ def persona_from(data) -> tuple[str, str] | None:
     name = name.strip()
     if not (0 < len(name) <= PERSONA_NAME_MAX and name[0].isalpha() and all(c.isalpha() or c in " -'" for c in name)):
         raise ValueError("invalid persona")
-    return name, plain_note(about)
+    manner = data.get("manner", [])
+    if not isinstance(manner, list) or len(manner) > PERSONA_MANNER_MAX:
+        raise ValueError("invalid persona")
+    if any(not isinstance(line, str) or len(line) > PERSONA_MANNER_LINE_MAX for line in manner):
+        raise ValueError("invalid persona")
+    lines = (plain_note(line) for line in manner)
+    return name, plain_note(about), *(line for line in lines if line)
 
 
-def _persona_prompt(persona: tuple[str, str] | None, guide: bool, room: bool = False) -> str:
+def _persona_prompt(persona: tuple[str, ...] | None, guide: bool, room: bool = False) -> str:
     if not persona:
         return ""
-    name, about = persona
+    name, about, *manner = persona
     who = PERSONA_WHO.format(name=name, about=about).replace(f"{name}. \n", f"{name}.\n")
+    if manner:
+        who += PERSONA_MANNER.format(name=name) + "".join(f"  {line}\n" for line in manner)
     if room:
         who += PERSONA_ROOM
     return who if guide else who + PERSONA_ANSWER
@@ -441,7 +463,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
-    persona: tuple[str, str] | None = None,
+    persona: tuple[str, ...] | None = None,
     room: bool = False,
     hand: bool = False,
     phone_apps: tuple[str, ...] | None = None,
@@ -465,7 +487,7 @@ def system_prompt(
     the v1 Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
-    persona: (name, about) from session.create (persona_from): the agent is
+    persona: (name, about, *manner) from session.create (persona_from): the agent is
     called that instead of Freefall and answers questions aloud as it.
     room: this task has a room note (room.set): the persona gets PERSONA_ROOM.
     Nothing changes without a persona.

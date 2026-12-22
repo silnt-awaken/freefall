@@ -238,7 +238,7 @@ class BrainConfig:
     draw_visible: bool = False
     # The name and manner the client's app gives the agent (session.create
     # `persona`, prompt.persona_from); None: it is Freefall.
-    persona: tuple[str, str] | None = None
+    persona: tuple[str, ...] | None = None
     # This task has a room note (session.create's app sent room.set): the
     # persona's line about the room is in the prompt (prompt.PERSONA_ROOM).
     room: bool = False

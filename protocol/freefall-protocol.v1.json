@@ -180,7 +180,7 @@
         "app_notes": {"type": "boolean"},
         "phone_apps": {"type": "array", "maxItems": 400, "items": {"type": "string", "minLength": 1, "maxLength": 80}, "description": "The client is an Android phone with these launcher apps: the planner is told it drives a phone and opens them with open \"Name\"."},
         "open_in": {"type": "boolean", "description": "The client runs open \"thing\" in \"App\": the planner may name the application a thing opens in. Absent or false: it never writes that form."},
-        "headset_actions": {"type": "boolean", "description": "The client hands headset \"action\" [\"what\"] lines to the user's headset (lock, unlock, travel_on, travel_off, bring_unlocked, bring_window, list_locked, recenter). Absent or false: the planner never writes them."},
+        "headset_actions": {"type": "boolean", "description": "The client hands headset \"action\" [\"what\"] lines to the user's headset (lock, unlock, travel_on, travel_off, bring_unlocked, bring_window, list_locked, recenter, read_notices, clear_notices, quiet_notices, tell_notices). Absent or false: the planner never writes them."},
         "owner_nonce": {"type": "string", "pattern": "^[A-Za-z0-9]{32,128}$", "description": "Fresh per session, from the app that started the brain only."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "hex HMAC-SHA256(owner token, \"freefall owner app\\n\" + owner_nonce). The token itself is never sent."}
       },
