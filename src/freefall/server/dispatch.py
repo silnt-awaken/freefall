@@ -177,6 +177,12 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        # The user took the step back while the gate still weighed it: there is
+        # nothing left to ask (the line is skipped, not refused).
+        brain = getattr(s, "planning", None)
+        if brain is not None and brain.interrupted.is_set():
+            await s.label("Working")
+            return False
         s.confirming[key] = what
         approved = await s.request(
             key,

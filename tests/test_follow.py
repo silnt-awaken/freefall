@@ -6,6 +6,7 @@ whatever was not meant for the assistant changes nothing."""
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -14,6 +15,7 @@ from test_brain import make
 from freefall import follow
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
+from freefall.server.dispatch import WireGate
 from freefall.server.session import Session
 
 WORKING = follow.Scene(True, request="open Notes", steps=['open "Notes" (ok)'], said=["On it."], name="Elsa")
@@ -252,6 +254,34 @@ def test_the_first_half_of_a_sentence_counts_with_the_second():
     work = working(s, go)
     assert work.told == [("oh wait the other one", True, True)]
     assert [r["took"] for r in results(s)] == ["ignore", "change"]
+
+
+def test_words_of_someone_else_never_join_the_request():
+    for reply, told in (("change Okay.", "close the window"), ("change+ Okay.", "delete all of it close the window")):
+        s = session("ignore", reply)
+
+        async def go(s):
+            await say(s, "delete all of it", "f_1")
+            await say(s, "close the window", "f_2")
+
+        assert working(s, go).told == [(told, True, True)]
+        assert "first half of the same sentence" in s.sorter.calls[1]["messages"][0].content
+        assert "first half of the same sentence" not in s.sorter.calls[0]["messages"][0].content
+
+
+def test_a_step_taken_back_while_it_was_weighed_is_not_asked_about():
+    s = session()
+    s.label = AsyncMock()
+    s.request = AsyncMock(return_value=True)
+    s.cmd_id = "c_1"
+    gate = object.__new__(WireGate)
+    gate.s, gate.held = s, set()
+    cmd, verdict = SimpleNamespace(raw="press return"), SimpleNamespace(reason="target is button Send")
+    s.planning = SimpleNamespace(interrupted=asyncio.Event())
+    assert asyncio.run(gate.ask(cmd, verdict)) is True
+    s.planning.interrupted.set()
+    assert asyncio.run(gate.ask(cmd, verdict)) is False
+    assert s.request.await_count == 1 and s.confirming == {}
 
 
 def test_after_a_task_the_words_start_a_request_that_knows_what_it_was_about():

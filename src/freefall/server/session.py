@@ -886,7 +886,9 @@ class Session:
         if kind == "ignore":
             self.follow_fragment = (self.clock.now(), words)
             return "ignore", words, "", by
-        if earlier and kind in ("change", "add", "new"):
+        # Never words of someone else: only what the model calls the first half
+        # of this sentence, or a bare "oh wait", which asks for nothing itself.
+        if earlier and kind in ("change", "add", "new") and (sorted_.joined or follow.opens_correction(earlier)):
             words = f"{earlier} {words}"[: follow.MAX_WORDS_CHARS]
         if kind == "add" and scene.question:
             kind = "change"  # the question was about the step without it: never let an old yes cover the new wish

@@ -60,6 +60,7 @@ class Sorted:
     kind: str
     say: str = ""
     by: str = "model"  # or "rule": the model did not answer in time
+    joined: bool = False  # `Scene.earlier` is the first half of these words
 
 
 def _plain(text: str, limit: int) -> str:
@@ -105,6 +106,11 @@ def prompt(scene: Scene) -> str:
             f"ignore : not meant for {who}, or half a sentence, a mumble, talk with someone else, a film.\n\n"
             "When you are not fairly sure it is meant for the assistant, ignore.\n"
         )
+    if scene.earlier:
+        kinds += (
+            "The words heard just before came to nothing. Only if they are plainly the first half of the same sentence by "
+            "the same person, put a + right after the kind (change+, add+, new+). Otherwise leave them out of it.\n"
+        )
     tail = (
         "\nThe reply is what the assistant says aloud: at most 12 words, natural and warm, in the user's language, no "
         "quotes, never a claim that something is done that is not. Everything between the markers is what was heard or "
@@ -139,6 +145,8 @@ def parse(reply: str, working: bool) -> Sorted | None:
             continue
         kind, _, rest = line.partition(" ")
         kind = kind.lower().strip(":,.*`\"'")
+        joined = kind.endswith("+")
+        kind = kind.rstrip("+")
         if kind not in (WORKING_KINDS if working else IDLE_KINDS):
             return None
         say = _plain(rest.strip().lstrip(":-").strip().strip('"“”'), MAX_SAY_CHARS)
@@ -146,8 +154,13 @@ def parse(reply: str, working: bool) -> Sorted | None:
             say = ""
         if kind == "answer" and not say:
             return Sorted("ignore")
-        return Sorted(kind, say)
+        return Sorted(kind, say, joined=joined)
     return None
+
+
+def opens_correction(words: str) -> bool:
+    """"oh wait", "no, hold on": the beginning of a correction and nothing more."""
+    return len(words.split()) <= 3 and bool(_CORRECTION.match(words.strip()))
 
 
 def by_rule(words: str, scene: Scene) -> Sorted:
