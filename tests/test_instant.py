@@ -469,6 +469,42 @@ def test_scroll_down_is_done_only_when_the_screen_moves(monkeypatch, mode):
     asyncio.run(run())
 
 
+def test_a_scroll_is_not_judged_by_a_picture_the_client_calls_blank(monkeypatch):
+    """A client that keeps the screen to itself sends an empty picture of its
+    size. Nothing can be seen to move on it, so the scroll it accepted is done,
+    at once. Only a plain `true` says so, and only for that picture."""
+    NoNetwork(monkeypatch)
+
+    async def picture(ws, s, **more):
+        seq = s.ring.seq + 1
+        await ws.send(frame(seq, color="gray", ts=1.0 + seq))
+        await send(ws, "media.frame.meta", seq=seq, display=7, **more)
+        await asyncio.sleep(0.05)
+
+    async def scroll(ws):
+        await send(ws, "input.text.append", text="scroll down")
+        await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+
+    async def run():
+        async with client("drive") as (ws, s):
+            s.cfg.app_response_timeout_s = 5
+            await picture(ws, s, blank=True)
+            await scroll(ws)
+            await until(ws, "task.updated", title="scroll down", state="done")
+            await asyncio.wait_for(s.job, 1)
+            assert not s.stopped
+            # The next picture is of the screen again: it has to show the scroll.
+            s.cfg.app_response_timeout_s = 0.3
+            for said in ({}, {"blank": False}, {"blank": 1}, {"blank": "yes"}):
+                await picture(ws, s, **said)
+                await scroll(ws)
+                err = await until(ws, "error", code="instant")
+                assert "no new screen frame" in err["message"], said
+                await asyncio.wait_for(s.job, 2)
+
+    asyncio.run(run())
+
+
 def test_dry_run_scroll_does_not_wait_for_the_screen(monkeypatch):
     NoNetwork(monkeypatch)
 

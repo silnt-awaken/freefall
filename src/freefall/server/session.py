@@ -1041,6 +1041,11 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        # The client says that this picture shows nothing: it
+                        # sends an empty one of the screen's size, because it
+                        # shares the screen only with a model (run_instant).
+                        if d.get("blank") is True:
+                            f.meta["blank"] = True
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -1735,9 +1740,12 @@ class Session:
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
                 # ignores the event): it is done only when the screen shows it.
+                # An empty picture in place of the screen can never show it.
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
-                    moved = await b.screen_moved()
+                    newest = self.ring.newest()
+                    if newest is None or not newest.meta.get("blank"):
+                        moved = await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
