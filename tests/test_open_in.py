@@ -68,6 +68,7 @@ def test_headset_lines_parse_and_are_taught_only_to_a_client_that_takes_them():
     cmd = parse_line('headset "lock"')
     assert isinstance(cmd, Command) and cmd.args == {"action": "lock", "what": None}
     assert parse_line('headset "bring_window" "office"').args == {"action": "bring_window", "what": "office"}
+    assert parse_line('headset "read_notices" "Anna"').args == {"action": "read_notices", "what": "Anna"}
     assert parse_line("headset 'RECENTER'").args["action"] == "recenter"
     for line in ('headset "lock_the_pc"', "headset", 'headset "lock" "a\\nb"', f'headset "lock" "{"x" * 81}"'):
         assert isinstance(parse_line(line), Rejected), line
