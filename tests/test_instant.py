@@ -111,6 +111,22 @@ def test_everything_else_goes_to_the_model(text):
     assert instant.match(text) is None
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["refresh my feed", "Refresh.", "please refresh the page", "refresh my feed on my Android phone", "reload it again"],
+)
+def test_on_a_phone_a_refresh_is_a_pull_down(text):
+    m = instant.match(text, platform="linux", phone=True)
+    assert m == instant.Intent("pull")
+    assert instant.plan(m, 724, 1568) == ["drag 362 470 362 1254"]
+    assert instant.match(text, platform="linux") is None  # a computer has no pull down
+
+
+@pytest.mark.parametrize("text", ["refresh Instagram", "refresh my memory", "refresh my feed and like the first post"])
+def test_a_refresh_that_is_more_than_a_pull_goes_to_the_model(text):
+    assert instant.match(text, platform="linux", phone=True) is None
+
+
 @pytest.mark.parametrize("gap", [" \t\u00a0", " " * 600], ids=["mixed", "padded"])
 def test_strip_only_the_separators_of_trailing_words(gap):
     assert instant.match(f"open my Rain  Notes{gap}APP,{gap}Please.!") == instant.Intent("open", text="Rain  Notes")
@@ -501,6 +517,35 @@ def test_a_scroll_is_not_judged_by_a_picture_the_client_calls_blank(monkeypatch)
                 err = await until(ws, "error", code="instant")
                 assert "no new screen frame" in err["message"], said
                 await asyncio.wait_for(s.job, 2)
+
+    asyncio.run(run())
+
+
+def test_refresh_my_feed_on_a_phone_is_one_pull_down_while_a_video_plays(monkeypatch):
+    """No model and no waiting, and a picture that keeps changing does not
+    stop it. Nothing moving afterwards is not called done."""
+    NoNetwork(monkeypatch)
+
+    async def ask(ws):
+        await send(ws, "input.text.append", text="refresh my feed", handed=True)
+        c = (await until(ws, "computer.commands"))["cmds"][0]
+        assert c["line"].startswith("drag "), c
+        await ack(ws, c)
+
+    async def run():
+        async with client("drive") as (ws, s):
+            s.phone_apps = ("X",)
+            for color in ("gray", "blue"):
+                await page_moved(ws, s, color)
+            await ask(ws)
+            await page_moved(ws, s, "red")
+            await until(ws, "task.updated", title="refresh my feed", state="done")
+            await asyncio.wait_for(s.job, 1)
+            assert not s.stopped
+            s.cfg.app_response_timeout_s = 0.3
+            await ask(ws)
+            await page_moved(ws, s, "red")
+            await until(ws, "error", code="instant")
 
     asyncio.run(run())
 

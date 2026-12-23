@@ -281,6 +281,28 @@ def test_region_freshness():
     s.tasks.close()
 
 
+def test_a_feed_that_moves_by_itself_can_be_scrolled_and_pulled_down():
+    """"Refresh my feed" on a phone with a video in it: the picture had changed
+    each time, and eight pulls in a row were refused as stale."""
+    s = Session(Config())
+    s.media(frame())
+    old = s.ring.newest()
+    s.media(frame(18, "red"))
+    new, now = s.ring.newest(), old.t + 4
+    pull, back_up, sideways = "drag 5 2 5 20", "drag 5 20 6 2", "drag 2 5 20 6"
+    for line in (pull, back_up):
+        assert not stale(parse_line(line), old, new, now, phone=True), line
+        assert stale(parse_line(line), old, new, now), line  # with a mouse it moves things
+    assert not stale(parse_line("scroll 5 5 0 120"), old, new, now)
+    # What presses something still needs the place the model saw.
+    for line in (sideways, "click 5 5"):
+        assert stale(parse_line(line), old, new, now, phone=True), line
+    # Another screen size (the phone was turned): the points mean something else.
+    turned = type(new)(new.jpeg, new.height, new.width, new.t, seq=new.seq, meta=dict(new.meta))
+    assert stale(parse_line(pull), old, turned, now, phone=True)
+    s.tasks.close()
+
+
 def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
     from pathlib import Path
     from websockets.asyncio.client import connect

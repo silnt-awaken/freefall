@@ -17,6 +17,7 @@
     again | a little more      -> within 15 s of a scroll: the same scroll
                                   (a little more: half of it)
     another page | one more page -> the same scroll again within 15 s, else one page down
+    refresh [my feed | the page | ...]   -> on a phone only: a pull down from the upper part
 
 A match becomes ordinary command lines. The session runs them through the
 safety gate and its mode (dry-run, background, drive) exactly like lines a
@@ -154,6 +155,17 @@ def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
     return ("cmd" if mac else "control", key)
 
 
+# On a phone, what refreshes is a pull down, whatever app is in front. One that
+# names an app ("refresh Instagram") goes to the model, which opens it first.
+_PULL = re.compile(
+    r"^(?:refresh|reload)"
+    r"(?:\s+(?:(?:my|the|this)\s+)?(?:news\s*feed|feed|timeline|page|screen|list|posts|tweets|inbox|it))?"
+    r"(?:\s+(?:again|for\s+me|(?:on|in)\s+(?:my|the|this)\s+(?:android\s+)?phone))*$",
+    re.I,
+)
+PULL_FROM, PULL_TO = 0.3, 0.8  # of the frame height: below an app's top bar, above its bottom bar
+
+
 _REPEAT = re.compile(
     r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)"
     r"|((?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more))$",
@@ -167,7 +179,7 @@ class InstantError(ValueError):
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # open | scroll | press | click | type | repeat
+    kind: str  # open | scroll | press | click | type | repeat | pull
     text: str = ""  # open: the name; type: the text
     keys: tuple[str, ...] = ()
     dx: int = 0
@@ -194,6 +206,7 @@ def match(
     now: float | None = None,
     platform: str | None = None,
     app: str | None = None,
+    phone: bool = False,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
@@ -203,6 +216,8 @@ def match(
     `app` is the app input goes to (the target app, else the frontmost app
     the client reports; None: unknown). Find, back, forward, reload and new
     tab match only when it is a known browser (BROWSER_ONLY).
+    `phone`: the client is a phone (session.create `phone_apps`), where a
+    refresh is a pull down.
     """
     if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
         return None
@@ -247,6 +262,9 @@ def match(
         return None
     verb = verb_match.group(1).lower()
     rest = (verb_match.group(2) or "").strip()
+
+    if phone and _PULL.match(low):
+        return Intent("pull")
 
     # Quoted words are text to act on, never a shortcut ("search 'undo'").
     if not any(q in s for q in "\"'“”‘«»"):
@@ -386,6 +404,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         pointer = None
     x, y = pointer if pointer is not None else (width // 2, height // 2)
     k = intent.kind
+    if k == "pull":
+        return [f"drag {width // 2} {round(height * PULL_FROM)} {width // 2} {round(height * PULL_TO)}"]
     if k == "scroll":
         dy = intent.dy
         if intent.pages:

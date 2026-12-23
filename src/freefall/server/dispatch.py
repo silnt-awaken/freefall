@@ -3,6 +3,7 @@
 import base64
 import math
 import os
+import sys
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -82,7 +83,18 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
-def stale(cmd, frame, latest, now):
+def only_moves_the_page(cmd, phone):
+    """Whether a line scrolls whatever is under it and presses nothing: a
+    `scroll`, and on a phone an up or down swipe (a drag there is a finger).
+    A sideways swipe can delete, answer or pay, so it does not count."""
+    if cmd.verb == "scroll":
+        return True
+    a = cmd.args
+    return cmd.verb == "drag" and phone and abs(a["y2"] - a["y1"]) >= 2 * abs(a["x2"] - a["x1"])
+
+
+def stale(cmd, frame, latest, now, phone=False):
+    """Whether the screen changed where a line acts since the model saw it."""
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
@@ -97,6 +109,10 @@ def stale(cmd, frame, latest, now):
     ):
         return True
     if frame.jpeg == latest.jpeg:
+        return False
+    if only_moves_the_page(cmd, phone):
+        # A feed with a video in it never stands still: "refresh my feed" was
+        # refused eight times in a row, until the task ran out of turns.
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
@@ -299,7 +315,13 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        if stale(cmd, frame, s.ring.newest(), s.clock.now(), phone=bool(s.phone_apps)):
+            # The verb only: what is on the screen is never logged.
+            print(
+                f"line refused: stale_target ({cmd.verb}, picture {s.clock.now() - frame.t:.1f} s old)",
+                file=sys.stderr,
+                flush=True,
+            )
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
