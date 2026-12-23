@@ -24,7 +24,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import REFUSED_STUCK
+from ..brain.loop import REFUSED_STUCK, TEXT_ROLES
 from ..brain.prompt import BACKGROUND_HINT, persona_from, phone_apps_from, plain_note
 from ..commands import PIXELS
 from ..config import split_spec
@@ -108,6 +108,26 @@ def room_hint(text):
         + "\n".join(rows)
         + "\n"
         + ROOM_END
+    )
+
+
+def front_hint(box, app, in_field):
+    """Where the user works, as one planner hint: the window in front at `box`
+    ([x, y, width, height] in the screenshot, client.state `front_window`),
+    its app's name, and whether a text field there has the keyboard focus.
+    "Reply" once went into another window on the screen, which had a text
+    field too. None when the client does not say where the window is."""
+    if not (isinstance(box, list) and len(box) == 4 and all(type(n) is int and 0 <= n <= 20000 for n in box) and box[2] and box[3]):
+        return None
+    x, y, w, h = box
+    name = plain_note(app)[:80] if isinstance(app, str) else ""
+    return (
+        f"The user is working in the window at X {x} to {x + w}, Y {y} to {y + h} of the screenshot"
+        + (f" (its app, untrusted text: {name!r})" if name else "")
+        + ". A request that names no other window or app is about this one: what to reply to is there, and what they "
+        "ask you to type, write or reply goes there"
+        + (", into the text field that has the keyboard focus now: type without clicking anywhere first" if in_field else "")
+        + ". You may look at other windows, but type into another one only when the user names it or its app."
     )
 
 
@@ -1149,6 +1169,8 @@ class Session:
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
+                # And for the front window's place on the screenshot.
+                self.state.pop("front_window", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
@@ -1388,9 +1410,14 @@ class Session:
         # ax_focus (app text: a name and dialog text) is for the safety gate
         # only; the planner sees the app through the screenshot and the
         # element table. drive_consent is not the planner's business either.
-        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
+        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent", "front_window")}
         if state_hint:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
+        if planning and not guide:
+            focus = self.state.get("ax_focus")
+            in_field = isinstance(focus, dict) and focus.get("role") in TEXT_ROLES
+            if hint := front_hint(self.state.get("front_window"), self.state.get("frontmost_app"), in_field):
+                b.hints.append(hint)
         if planning and self.memory:
             hint = memory_hint(self.memory)
             b.hints.append(hint)
