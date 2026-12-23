@@ -50,6 +50,24 @@ def test_without_the_model_only_a_plain_correction_or_her_name_counts(words, kin
     assert follow.by_rule(words, WORKING).kind == kind
 
 
+@pytest.mark.parametrize("words", ["Thanks.", "thank you", "Okay, cool, thank you Elsa!", "thanks so much"])
+@pytest.mark.parametrize("scene", [WORKING, IDLE])
+def test_thanks_get_a_word_back_even_without_the_model(words, scene):
+    assert follow.by_rule(words, scene) == follow.Sorted("answer", follow.THANKS_REPLY, by="rule")
+
+
+@pytest.mark.parametrize("words", ["thanks to him we lost", "no thanks", "thank you for calling the bank"])
+def test_what_only_begins_like_thanks_gets_none(words):
+    assert follow.by_rule(words, IDLE).kind == "ignore"
+
+
+def test_the_model_is_told_to_talk_back_and_not_to_ignore_thanks():
+    for scene in (WORKING, IDLE):
+        ignored = next(line for line in follow.prompt(scene).splitlines() if line.startswith("ignore"))
+        assert "thanks" not in ignored
+    assert "small talk" in follow.prompt(IDLE) and "is rude" in follow.prompt(IDLE)
+
+
 def test_a_model_that_fails_or_is_slow_never_raises():
     class Broken:
         async def stream(self, *a, **k):
@@ -214,6 +232,17 @@ def test_an_answer_or_talk_with_someone_else_leaves_the_task_alone():
         s = session(reply)
         assert working(s, lambda s: say(s, "what are you doing")).told == []
         assert [r["took"] for r in results(s)] == [took]
+
+
+def test_thanks_after_the_work_are_answered_aloud():
+    s = session("answer Anytime!")
+
+    async def go():
+        await s.create({"modes": ["dry-run"], "persona": {"name": "Elsa", "about": "A companion."}})
+        await say(s, "thanks")
+
+    asyncio.run(go())
+    assert results(s) == [{"follow": "f_1", "took": "answer", "text": "thanks", "say": "Anytime!"}]
 
 
 def test_a_change_takes_an_open_question_away_with_no_as_its_answer():

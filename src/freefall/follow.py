@@ -8,7 +8,7 @@ session's business (`Session.follow`).
 
 - change  what the assistant is doing is no longer wanted: stop and plan again
 - add     goes with the request: taken in at the next turn, nothing stops
-- answer  a question or remark the assistant answers aloud, nothing stops
+- answer  a question, a remark, thanks or small talk the assistant answers aloud, nothing stops
 - stop    end the task
 - new     nothing runs: a new request
 - about   nothing runs: a new request about a notification the assistant has just
@@ -42,6 +42,16 @@ _CORRECTION = re.compile(
     r"(?:wait|hold on|hang on|no|nope|not that|don'?t|do not|never ?mind|actually|scratch that|instead|i meant|i mean)\b",
     re.IGNORECASE,
 )
+
+
+# "Thanks", "okay cool thank you Elsa": said to whoever has just helped.
+_THANKS = re.compile(
+    r"^(?:(?:oh|hey|ok|okay|alright|great|cool|nice|perfect|awesome|good|elsa|yes|yeah)[\s,.!]+)*"
+    r"(?:thanks|thank you|thank ya|thx|cheers|much appreciated|appreciate it)"
+    r"(?:[\s,.!]+(?:elsa|so much|very much|a lot|a bunch|again|for that|for the help|girl|dear))*[\s,.!]*$",
+    re.IGNORECASE,
+)
+THANKS_REPLY = "You're welcome."
 
 
 @dataclass
@@ -89,10 +99,10 @@ def prompt(scene: Scene) -> str:
             "add <short reply> : they add a detail or a further wish that fits with what is being done "
             '("and make it louder", "the blue one", "then send it to Dana").\n'
             f"answer <short reply> : they ask {who} something about this work or talk to {who}, and nothing about the "
-            'work changes ("what are you doing?", "how long will it take?"). The reply is the answer, from what is '
-            "written below only.\n"
+            'work changes ("what are you doing?", "how long will it take?", "thanks", "you are quick"). What the reply '
+            "says of the work is from what is written below only.\n"
             "stop : they only want it to end, with nothing instead.\n"
-            f"ignore : not meant for {who}, or nothing to do about it (thanks, a mumble, half a sentence, talk with "
+            f"ignore : not meant for {who}, or nothing to do about it (a mumble, half a sentence, talk with "
             "someone else, a film).\n\n"
             "Stopping good work for words that were not meant for it is worse than missing some: when you are not "
             "fairly sure, ignore. A plain correction right after a request is nearly always meant.\n"
@@ -109,10 +119,13 @@ def prompt(scene: Scene) -> str:
             f"{who} {did} and does nothing now.\n"
             f"new : a request or question for {who}, also one that only makes sense after the last request "
             '("no, the other one", "now close it", "what does it say?").\n'
-            f"answer <short reply> : a friendly remark to {who} that needs no work at all, by name or plainly about "
-            'what was just done ("thanks Elsa", "nice one").\n'
+            f"answer <short reply> : they talk to {who} and it needs no work at all: thanks, praise, a reaction to what "
+            'was just done or said, a greeting, small talk, how they feel ("thanks", "nice one", "okay cool", "how are '
+            'you?", "that took a while"). No name is needed. Reply like a friend who is glad to talk.\n'
             f"ignore : not meant for {who}, or half a sentence, a mumble, talk with someone else, a film.\n\n"
-            "When you are not fairly sure it is meant for the assistant, ignore.\n"
+            f"{who} is company to talk with, not only a tool, and saying nothing back to thanks is rude. Thanks, or a "
+            f"short reaction right after {who} was at work or spoke, is meant for {who} unless it plainly names someone "
+            "else. For any other words, when you are not fairly sure they are meant for the assistant, ignore.\n"
         )
         if scene.notices:
             kinds += (
@@ -182,9 +195,11 @@ def opens_correction(words: str) -> bool:
 
 
 def by_rule(words: str, scene: Scene) -> Sorted:
-    """Without the model: only a plain correction of running work counts, her name, or a word for the notification."""
+    """Without the model: only a plain correction of running work counts, thanks, her name, or a word for the notification."""
     if scene.working and _CORRECTION.match(words.strip()):
         return Sorted("change", by="rule")
+    if _THANKS.match(words.strip()):
+        return Sorted("answer", THANKS_REPLY, by="rule")
     if not scene.working and scene.notices and _ABOUT.search(words):
         return Sorted("about", by="rule")
     named = scene.name and re.search(rf"\b{re.escape(scene.name)}\b", words, re.IGNORECASE)
