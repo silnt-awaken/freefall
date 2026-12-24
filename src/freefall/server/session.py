@@ -1508,7 +1508,7 @@ class Session:
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
             intent = instant.match(
-                text,
+                instant.unaddressed(text, self.persona[0] if self.persona else None),
                 last_scroll=self.last_scroll,
                 now=self.clock.now(),
                 platform=self.platform,

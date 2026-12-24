@@ -199,6 +199,17 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+def unaddressed(text: str, name: str | None) -> str:
+    """`text` without the agent's `name` it starts with ("Hey Elsa, open Notes"
+    is "open Notes"). An app that wakes its agent by name hears the name in
+    most requests; a command does not become the model's for it. Only at the
+    start, and only this name: what is typed for the user stays as it is."""
+    if not name:
+        return text
+    lead = rf"^\s*(?:(?:hey|ok|okay)[\s,.!]+)?{re.escape(name)}(?:[\s,.!:]+|$)"
+    return re.sub(lead, "", text, count=1, flags=re.I)
+
+
 def match(
     text: str,
     *,
