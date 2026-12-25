@@ -520,6 +520,11 @@ BROWSER_NAMES = (
 WINDOWS_HOSTS = frozenset({"explorer", "msedge", "chrome", "applicationframehost"})
 
 
+def program_name(name: str) -> str:
+    """A reported app or program, to compare with another report: "WINWORD.EXE" is "winword"."""
+    return name.strip().casefold().removesuffix(".exe")
+
+
 def same_app(opened: str, front: str, phone: bool = False) -> bool:
     """Is `front` (the frontmost app's name) what `open "opened"` asked for?
     Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder.
@@ -734,7 +739,9 @@ class Brain:
         self._turn_strokes = 0
         self._stroke_points = 0
         self._stroke_capped = False
-        self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._opened: str | None = None  # what the last `open "..."` that ran asked for, as the model wrote it
+        self._opened_text: str | None = None  # its first quoted words; None for a full URL
+        self._opened_program: str | None = None  # what the client says it opened; only helps the comparison
         self._front_doubted: set[str] = set()  # Windows: opened names a done was refused for once (_app_check)
         self.follows: list[str] = []  # what the user said while the run worked and meant it (follow)
         self._follow_pending = False  # words no turn has been told yet
@@ -1920,12 +1927,17 @@ class Brain:
             # with a scheme or without ("netflix.com"). `open ... in "App"`
             # names the app that must come to the front, whatever it opened.
             what, app = cmd.args["text"].strip(), cmd.args.get("app")
+            program = res.opened_app
             if app:
-                self._opened = res.opened_app or app
-            elif SCHEME.match(what) or (not res.opened_app and is_link(what)):
-                self._opened = None
+                self._opened = app
+                if program and not same_app(app, program):
+                    program = None  # "Edge" was asked for: Chrome is not it, whatever the client opened
+            elif SCHEME.match(what) or (is_link(what) and not (program and same_app(what, program))):
+                self._opened = program = None
             else:
-                self._opened = res.opened_app or cmd.args["text"]
+                self._opened = what
+            self._opened_program = program
+            self._opened_text = None if SCHEME.match(what) else what
             if self.cfg.background and res.opened_kind == "app":
                 # Background never brings an app forward, so the next
                 # screenshot still shows the old app in front. Without this a
@@ -2507,7 +2519,7 @@ class Brain:
             self.print(f"done not confirmed ({why}); ended: the model {ended}")
             return True
         self._refused_actions = list(self._turn_actions)
-        if self._front_refused:
+        if self._front_refused and self._on_windows():
             return False  # _verify_done said what to do, and never to open it again
         ran = "; ".join(dict.fromkeys(self._ran_shown))
         self.feedback.append(
@@ -2542,8 +2554,10 @@ class Brain:
 
     def _chat_context(self) -> bool:
         """Return or a Send button here may send a message: the app is a chat
-        or mail app, or the task is about sending one."""
-        apps = (self.notes_app(), self.frontmost_app(), self._opened)
+        or mail app, or the task is about sending one. An opened app counts by
+        the words the model wrote, never by the program the client reports:
+        WhatsApp as a web app is "msedge" there."""
+        apps = (self.notes_app(), self.frontmost_app(), self._opened, self._opened_text)
         if any(isinstance(a, str) and CHAT_APPS.search(a) for a in apps):
             return True
         return bool(SEND_TASK.search(getattr(self, "task", "") or ""))
@@ -2638,7 +2652,8 @@ class Brain:
         typed line break are all one Return; case and spacing do not
         count."""
         v, a = cmd.verb, cmd.args
-        app = next((x for x in (self.notes_app(), self.frontmost_app(), self._opened) if isinstance(x, str)), "")
+        known = (self.notes_app(), self.frontmost_app(), self._opened_text, self._opened)
+        app = next((x for x in known if isinstance(x, str)), "")
         ret = self._return_send(cmd, focused)
         els: list[dict | None]
         if ret is not None:
@@ -2966,22 +2981,30 @@ class Brain:
         Unknown (no report, dry run) is None: step_done still judges the frame.
         Only where `open` activates the app (Drive). Background opens it
         without bringing it forward, so another app in front is normal there.
-        Windows names the program, a weak witness: none against an app a host
-        program may show (WINDOWS_HOSTS), and one refused done for each opened
-        thing. A Mac and a phone name the app, so there the report stands."""
+        The app in front is right by the name asked for, or when it is the
+        program the client said it opened. Windows names the program, a weak
+        witness: none against an app a host program may show (WINDOWS_HOSTS)
+        when the client did not say what it opened, and one refused done for
+        each name. A Mac and a phone name the app, so there the report stands."""
         if self._opened is None or self.cfg.dry_run or self.cfg.background:
             return None
         front = self.frontmost_app()
         if not front or same_app(self._opened, front, phone=bool(self.cfg.phone_apps)):
             return None
-        if resolve_platform(self.cfg.platform) == "windows":
+        program = self._opened_program
+        if program and program_name(program) == program_name(front):
+            return None
+        if self._on_windows():
             if self._opened.casefold() in self._front_doubted:
                 return None
             named = self._opened.strip().lower()
             browser = is_browser(named) or any(named in names for names in BROWSER_NAMES)
-            if front.strip().lower().removesuffix(".exe") in WINDOWS_HOSTS and not browser:
+            if program is None and program_name(front) in WINDOWS_HOSTS and not browser:
                 return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
+
+    def _on_windows(self) -> bool:
+        return resolve_platform(self.cfg.platform) == "windows"
 
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
@@ -3054,10 +3077,13 @@ class Brain:
             self._front_refused = True
             self.print(f"done refused: {why}")
             self._log("done_check", ok=False, reason=why)
-            self.feedback.append(
-                f"You wrote done, but {why}. Look at the picture. If what was asked is showing, go on or write done; "
-                "if not, say what went wrong. Do not open it again."
+            what_next = (
+                "Look at the picture. If what was asked is showing, go on or write done; if not, say what went wrong. "
+                "Do not open it again."
+                if self._on_windows()
+                else "Check the screen and continue, or say what went wrong."
             )
+            self.feedback.append(f"You wrote done, but {why}. {what_next}")
             return 0.0
         self._verify_held = None
         if self._frames_held_now() and (why := await self._wait_frames()) is not None:
@@ -3384,6 +3410,7 @@ class Brain:
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
+                self._front_refused = False  # an earlier done's; _verify_done says it for this one
                 acted = self._last_mutating_cmd is not None
                 unchanged = (self.cfg.verify_done or acted) and await self._settle()
                 if await self._heard_out():
@@ -3456,7 +3483,7 @@ class Brain:
                         break
                     if not self.cfg.dry_run and turn < self._turns_max:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
-                        if not self._front_refused:
+                        if not (self._front_refused and self._on_windows()):
                             self.feedback.append(
                                 f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
                             )

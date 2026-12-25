@@ -253,6 +253,36 @@ def test_return_after_typing_is_a_send_in_a_chat_task_in_any_app(task):
     assert len(asked) == 1 and "sends again" in asked[0][1]
 
 
+@pytest.mark.parametrize(
+    "line, program, chat",
+    [
+        ('open "WhatsApp"', "msedge", True),  # a web app: the client reports the browser that shows it
+        ('open "WhatsApp"', None, True),
+        ('open "web.whatsapp.com"', "chrome", True),
+        ('open "web.whatsapp.com" in "Chrome"', "chrome", True),
+        ('open "Notes"', "Slack", False),  # what the client reports never decides it, only the name asked for
+    ],
+)
+@pytest.mark.parametrize("front", ["msedge", None])
+def test_the_name_asked_for_tells_a_chat_not_the_program_that_shows_it(line, program, chat, front):
+    # Neither the request nor a field's name says that Return sends here.
+    turn = 'type "it works{end}"\npress return\n'
+    brain, _, asked, _ = _brain([line + "\n" + turn.format(end=""), turn.format(end="!")], max_turns=2)
+    execute = brain.executor.execute
+
+    async def reported(cmd, frame):
+        res = await execute(cmd, frame)
+        if cmd.verb == "open":
+            res.opened_app = program
+        return res
+
+    brain.executor.execute = reported
+    brain.frontmost_app = lambda: front
+    asyncio.run(brain.run("it works, for Sam"))
+    assert brain._chat_context() is chat
+    assert len(asked) == (1 if chat else 0) and all("sends again" in why for _, why in asked)
+
+
 def test_a_send_button_is_a_send_in_any_app():
     brain, _, asked, _ = _brain(['type "a"\nclick 100 100\n', 'type "b"\nclick 100 100\n'], max_turns=2)
     send = {"role": "AXButton", "title": "Send", "x": 90, "y": 90, "w": 20, "h": 20}

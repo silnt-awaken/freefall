@@ -135,6 +135,86 @@ def test_on_a_phone_google_is_an_app_of_its_own():
     assert same_app("Google", "Chrome") and not same_app("Google", "Chrome", phone=True)
 
 
+def _opening(monkeypatch, scripts, front, opened_app=None, platform="windows", **cfg):
+    """A run whose client reports `front` in front and `opened_app` (a name, or
+    one by opened text) with the answer of an open. (brain, provider, result)"""
+    as_brain_host(monkeypatch, platform)
+    cfg = {"max_turns": len(scripts), "app_response_timeout_s": 0.05, "early_done_threshold": None, **cfg}
+    decider = FakeDecider({"risk": 0, "step_done": 0.95})
+    brain, provider, *_ = make(scripts, decider=decider, dry_run=False, platform=platform, **cfg)
+    execute = brain.executor.execute
+
+    async def reported(cmd, frame):
+        res = await execute(cmd, frame)
+        if cmd.verb == "open":
+            res.opened_app = opened_app.get(cmd.args["text"]) if isinstance(opened_app, dict) else opened_app
+        return res
+
+    brain.executor.execute = reported
+    brain.frontmost_app = lambda: front
+    return brain, provider, asyncio.run(brain.run("open it"))
+
+
+def _told(provider, turn):
+    return provider.calls[turn - 1]["messages"][1].content
+
+
+def test_the_program_the_client_opened_stands_for_the_app_asked_for(monkeypatch):
+    for program, front in (("msedge", "msedge"), ("PlayerHost.exe", "playerhost"), ("WINWORD", "winword")):
+        _, provider, result = _opening(monkeypatch, ['open "Netflix"\ndone "ok"\n'], front, program)
+        assert result.status == "done" and len(provider.calls) == 1
+
+
+@pytest.mark.parametrize("front", ["Spotify", "chrome", "explorer"])
+def test_a_known_program_behind_another_is_doubted_once_under_the_name_asked_for(monkeypatch, front):
+    # Both programs are known here, so one that may show other apps' windows is no excuse.
+    brain, provider, result = _opening(monkeypatch, ['open "Netflix"\ndone "ok"\n', 'done "ok"\n'], front, "msedge")
+    assert f'"Netflix" is not in front (the frontmost app is "{front}")' in _told(provider, 2)
+    assert '"msedge"' not in _told(provider, 2)
+    assert result.status == "done" and len(provider.calls) == 2
+
+
+def test_a_named_browser_is_not_the_other_one_the_client_opened(monkeypatch):
+    for program, front in (("chrome", "chrome"), (None, "chrome")):
+        scripts = ['open "netflix.com" in "Edge"\ndone "ok"\n', 'done "ok"\n']
+        _, provider, _ = _opening(monkeypatch, scripts, front, program)
+        assert '"Edge" is not in front (the frontmost app is "chrome")' in _told(provider, 2)
+    _, provider, result = _opening(monkeypatch, ['open "netflix.com" in "Edge"\ndone "ok"\n'], "msedge", "msedge")
+    assert result.status == "done" and len(provider.calls) == 1
+
+
+def test_an_address_is_never_an_app_whatever_opened_it(monkeypatch):
+    for line in ('open "netflix.com"', 'open "https://netflix.com"'):
+        brain, *_ = _opening(monkeypatch, [line + '\ndone "ok"\n'], "Spotify", "chrome")
+        assert brain._app_check() is None
+    # An app whose name reads like an address is one when the client says so.
+    brain, *_ = _opening(monkeypatch, ['open "Booking.com"\ndone "ok"\n'], "Spotify", "Booking.com", platform="macos")
+    assert '"Booking.com" is not in front' in brain._app_check()
+
+
+def test_each_opened_name_has_its_own_doubt(monkeypatch):
+    # Both show in Edge: one doubt must not cover everything Edge shows.
+    scripts = ['open "Netflix"\ndone "ok"\n', 'open "YouTube Music"\ndone "ok"\n', 'done "ok"\n']
+    _, provider, result = _opening(monkeypatch, scripts, "Spotify", "msedge")
+    assert '"Netflix" is not in front' in _told(provider, 2)
+    assert '"YouTube Music" is not in front' in _told(provider, 3)
+    assert result.status == "done"
+
+
+def test_a_second_open_of_the_same_thing_is_not_doubted_again(monkeypatch):
+    scripts = ['open "Netflix"\ndone "ok"\n', 'open "netflix"\ndone "ok"\n']
+    _, provider, result = _opening(monkeypatch, scripts, "Spotify", {"Netflix": "msedge", "netflix": "msedge"})
+    assert result.status == "done" and len(provider.calls) == 2
+
+
+def test_a_later_refusal_for_another_reason_still_says_what_ran(monkeypatch):
+    # The first done is refused for the app in front, the second because the click changed nothing.
+    scripts = ['open "Netflix"\ndone "ok"\n', 'click 10 10\ndone "ok"\n', 'done "ok"\n']
+    brain, provider, _ = _opening(monkeypatch, scripts, "Spotify", "msedge")
+    assert "changed nothing on screen" in _told(provider, 3)
+    assert "These lines already ran: " in _told(provider, 3)
+
+
 @pytest.mark.parametrize("platform", ["windows", "macos"])
 def test_a_done_with_another_app_in_front_never_asks_for_a_second_open(monkeypatch, platform):
     as_brain_host(monkeypatch, platform)
@@ -155,9 +235,13 @@ def test_a_done_with_another_app_in_front_never_asks_for_a_second_open(monkeypat
     result = asyncio.run(brain.run("open Netflix"))
     told = provider.calls[1]["messages"][1].content
     assert '"Netflix" is not in front' in told
-    assert "If what was asked is showing, go on or write done" in told and "Do not open it again" in told
-    # Nothing beside it that sends the model back to the same line.
-    assert "Verifier thinks" not in told and "did not take effect" not in told
+    windows = platform == "windows"
+    assert ("If what was asked is showing, go on or write done" in told) is windows
+    assert ("Do not open it again" in told) is windows
+    # Windows: nothing beside it that sends the model back to the same line. A
+    # Mac's report is true, so there opening it is right, and the old words stay.
+    assert ("Check the screen and continue, or say what went wrong." in told) is not windows
+    assert ("Verifier thinks" in told) is not windows and ("If the work is finished, say so" in told) is not windows
     assert result.status == ("done" if platform == "windows" else "unverified")
 
 
