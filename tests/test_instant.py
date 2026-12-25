@@ -18,6 +18,7 @@ from freefall.commands import Command, Rejected, parse_line
 from freefall.config import Config
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
+from freefall.server.dispatch import MAX_RECOVERIES
 from freefall.server.session import HEADER
 from brain_host import as_brain_host
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
@@ -674,7 +675,12 @@ def test_open_refusals_stay_instant_and_never_call_planner(
 ):
     as_brain_host(monkeypatch, "macos")
     net = NoNetwork(monkeypatch)
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    # Without a model there is nobody else to ask. With one, only a name that
+    # was not found goes on to it (test_a_name_that_is_no_app_goes_to_the_model_once).
+    if refusal == "open_not_found":
+        monkeypatch.setattr("freefall.config.Config.api_key", lambda self, vendor: None)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     async def run():
         async with client("background", decider="fake") as (ws, s):
@@ -690,3 +696,97 @@ def test_open_refusals_stay_instant_and_never_call_planner(
 
     asyncio.run(run())
     assert net.calls == []
+
+
+def model(monkeypatch, turns, seen):
+    """A model with a key that writes turns[i] on its i-th turn (the last one from then on)."""
+
+    class Planner:
+        name = "fake:test"
+        timing = None
+
+        async def stream(self, messages, *a, **kw):
+            seen.append(messages[-1].content)
+            for line in turns[min(len(seen), len(turns)) - 1]:
+                yield line + "\n"
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **kw: Planner())
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+
+@pytest.mark.parametrize("mode", ["drive", "background"])
+def test_a_name_that_is_no_app_goes_to_the_model_once(monkeypatch, mode):
+    # "Hey Elsa, open YouTube": no app has that name, but the model knows its address.
+    as_brain_host(monkeypatch, "windows")
+    net, seen = NoNetwork(monkeypatch), []
+    model(monkeypatch, [['open "https://www.youtube.com"', 'done "YouTube is open"']], seen)
+
+    async def run():
+        async with client(mode, decider="fake") as (ws, s):
+            s.follow_hint = ("show me a video", "asked which site")
+            await send(ws, "input.text.append", text="open YouTube")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'open "YouTube"' and not seen
+            s.follow_hint = None  # what a follow-up's caller does once the job runs
+            await ack(ws, c, ok=False, error="open_not_found")
+            events = []  # until the model's line: no error is told meanwhile
+            while True:
+                event = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                events.append(event)
+                if event["type"] == "computer.commands":
+                    break
+            assert not [e for e in events if e["type"] == "error"]
+            c = events[-1]["data"]["cmds"][0]
+            assert c["line"] == 'open "https://www.youtube.com"'
+            await ack(ws, c)
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", title="open YouTube", state="done")
+            await asyncio.wait_for(s.job, 3)
+            assert [t.title for t in s.tasks.list()] == ["open YouTube"] and not s.stopped and s.user_tasks
+
+    asyncio.run(run())
+    assert "asked which site" in seen[0]
+    assert "Task: open YouTube" in seen[0] and 'open "YouTube" did not run (open_not_found)' in seen[0]
+    assert net.calls == []
+
+
+def test_the_model_never_hands_a_name_back_to_the_instant_commands(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    model(monkeypatch, [[f'open "YouTube {n}"'] for n in range(9)], seen)
+
+    async def run():
+        async with client("drive", decider="fake") as (ws, s):
+            await send(ws, "input.text.append", text="open YouTube")
+            lines = []
+            for _ in range(1 + MAX_RECOVERIES + 1):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                lines.append(c["line"])
+                await ack(ws, c, ok=False, error="open_not_found")
+            await until(ws, "task.updated", state="stopped")
+            await asyncio.wait_for(s.job, 3)
+            assert lines == ['open "YouTube"', *(f'open "YouTube {n}"' for n in range(MAX_RECOVERIES + 1))]
+
+    asyncio.run(run())
+    assert len(seen) == MAX_RECOVERIES + 1
+
+
+@pytest.mark.parametrize("case", ["open_failed", "blank", "scroll"])
+def test_every_other_instant_failure_stays_instant(monkeypatch, case):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    model(monkeypatch, [['done "ok"']], seen)
+
+    async def run():
+        async with client("drive", decider="fake") as (ws, s):
+            if case == "blank":  # the client shares no screen with a model
+                s.ring.newest().meta["blank"] = True
+            await send(ws, "input.text.append", text="scroll down" if case == "scroll" else "open YouTube")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, c, ok=False, error="open_failed" if case == "open_failed" else "open_not_found")
+            assert "did not run" in (await until(ws, "error", code="instant"))["message"]
+            await asyncio.wait_for(s.job, 3)
+            assert s.stopped
+
+    asyncio.run(run())
+    assert seen == []

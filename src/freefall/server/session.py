@@ -31,7 +31,7 @@ from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
-from ..commands import MAX_TYPE_CHARS, quote
+from ..commands import MAX_TYPE_CHARS, parse_line, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import error_text, redact
@@ -42,7 +42,7 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
-from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, recoverable, refusal_feedback, scripted
 from . import routines
 
 HEADER = struct.Struct(">BdI")
@@ -1739,8 +1739,34 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider))
+        # What this request follows on: the caller forgets it once the job runs.
+        context = (self.follow_hint, self.about)
+        self.job = asyncio.create_task(self.run_instant(t, intent, decider, context))
         return self.describe(t)
+
+    def planner_after(self, command, decider, context):
+        """The planner for an instant `open` whose name is no app or folder
+        ("open YouTube"): it may know the address. `command`: that line. None
+        when no model can take the request: no key, a scripted one that may not
+        act here, or a client that shows its screen to no model (blank)."""
+        newest = self.ring.newest()
+        if newest is None or newest.meta.get("blank") or self.stopping or self.guard_tripped():
+            return None
+        kept = (self.follow_hint, self.about)
+        self.follow_hint, self.about = context
+        try:
+            self.require_key(self.cfg.provider)
+            if scripted(self.cfg.provider) and not self.scripted_ok(self.mode):
+                return None
+            b = self.brain(decider=decider, planning=True)
+        except Exception as exc:
+            log(f"instant open: no app by that name, and no model to ask ({type(exc).__name__})")
+            return None
+        finally:
+            self.follow_hint, self.about = kept
+        error = "open_not_found"
+        b.feedback.append(refusal_feedback(command, error, recoverable(error, self.mode, command.verb)))
+        return b
 
     def pointer_px(self, frame):
         """The pointer sent with this request (push to talk), in `frame`
@@ -1749,10 +1775,12 @@ class Session:
         p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
-    async def run_instant(self, t, intent, decider=None):
+    async def run_instant(self, t, intent, decider=None, context=(None, [])):
         """The matched lines go through the same safety gate, mode checks and
-        client acknowledgements as a model's lines; no model is called."""
-        b = None
+        client acknowledgements as a model's lines; no model is called. Only an
+        `open` of a name the client does not know goes on to the planner, once:
+        a planned task never comes back here."""
+        b = planner = None
         status = "stopped"
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
@@ -1798,8 +1826,16 @@ class Session:
                         else "stopped"
                     )
                 )
-                why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                code = why.split(":")[0]
+                if intent.kind == "open" and code == "open_not_found":
+                    planner = self.planner_after(parse_line(lines[0]), decider, context)
+                if planner is not None:
+                    status = "to_model"
+                    self.stopped.discard(t.id)
+                    log(f"task {t.id}: no app by that name; the request goes to the model")
+                else:
+                    why = self.INSTANT_ERRORS.get(code, why)
+                    await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
         except AgentActing as exc:
@@ -1825,6 +1861,8 @@ class Session:
         finally:
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
+        if planner is not None:
+            return await self.plan(planner, t)
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
