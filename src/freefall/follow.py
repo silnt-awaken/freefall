@@ -70,6 +70,7 @@ class Scene:
     # (app, who or what) of the notifications it spoke of. Never their text: what
     # was heard may be for someone else, so nothing is asked about them yet.
     notices: list[tuple[str, str]] = field(default_factory=list)
+    headset: bool = False  # the user wears the headset app's headset: its things are named to the model
 
 
 @dataclass
@@ -137,6 +138,14 @@ def prompt(scene: Scene) -> str:
         kinds += (
             "The words heard just before came to nothing. Only if they are plainly the first half of the same sentence by "
             "the same person, put a + right after the kind (change+, add+, new+). Otherwise leave them out of it.\n"
+        )
+    if scene.headset:
+        kinds += (
+            f"The user wears a headset, and {who} also works what is in the room around them: the dock (the bar of tools), "
+            "the checklist, the marker, the magnifying glass, the windows, Travel Mode, Remote mode. A wish about one of "
+            f"these is meant for {who}. The words come from speech-to-text, which often writes dock as "
+            '"duck", "dog", "doc", "dark" or "talk": words like "hide the dog" or "where is the duck" are about the dock. '
+            "Talk about a real dog or duck is not.\n"
         )
     tail = (
         "\nThe reply is what the assistant says aloud: at most 12 words, natural and warm, in the user's language, no "

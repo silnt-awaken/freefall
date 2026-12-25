@@ -8,6 +8,8 @@
   is_stop(text)             True when the whole utterance is a stop word
                             ("stop", "arrête", "توقف" ...): the session stops
                             the running task instead of starting a new one
+  dock_heard(text)          a short command about the headset app's dock, its
+                            name put right where speech-to-text wrote "duck"
 
 Stop words are whole utterances only, so "stop the timer" stays a task.
 """
@@ -41,6 +43,33 @@ def clean_transcript(text: str) -> str:
     if not any(unicodedata.category(ch)[0] in "LN" for ch in words):
         return ""
     return " ".join(words.split())
+
+
+# The dock is the bar of tools in the headset app (Elsewhere). Speech-to-text
+# often writes it as a commoner word that sounds like it. Only a whole
+# utterance that is a command to show, hide, bring or find it counts, so a
+# sentence about an animal, a document that is opened, and words to be typed
+# ("type hide the dog") stay as they were heard. "My dog" is an animal and
+# "show me the dog" may be a picture: those are left to the model, which is
+# told of the dock (brain/prompt.py HEADSET_DOCK).
+_DOCK_COMMAND = re.compile(
+    r"^(?P<before>(?:(?:hey|ok|okay|oh|please|now|just|elsa|elza|ilsa|can you|could you|would you|will you)[\s,.!]+)*"
+    r"(?:(?P<plain>hide|show|dismiss|summon|bring|bring back|where is|where's|where’s)"
+    r"|(?P<tailed>put|move|pull|take|where did|where has))\s+(?:the\s+|(?P<my>my\s+))?)"
+    r"(?P<word>duck|dog|doc|dark)"
+    r"(?P<tail>\s+(?:away|back|here|over here|over|closer|to me|back to me|closer to me|in front of me|go|gone))?"
+    r"(?P<after>(?:[\s,.!]+(?:please|now|again|elsa|elza|ilsa|thanks|thank you))*[\s,.!?]*)$",
+    re.IGNORECASE,
+)
+
+
+def dock_heard(text: str) -> str:
+    """`text` with "dock" for the word the speech model wrote in its place, or
+    `text` itself when it is not a short command about the dock."""
+    m = _DOCK_COMMAND.match(text)
+    if not m or (m["tailed"] and not m["tail"]) or (m["my"] and m["word"].lower() != "doc"):
+        return text
+    return text[: m.start("word")] + "dock" + text[m.end("word") :]
 
 
 def _norm(text: str) -> str:

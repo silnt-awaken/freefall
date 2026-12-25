@@ -279,6 +279,9 @@ class BrainConfig:
     # The client hands `headset "<action>"` lines to the user's headset
     # (session.create `headset_actions`): the prompt teaches them.
     headset: bool = False
+    # That client and its headset also take the dock's actions
+    # (session.create `headset_dock`): the prompt teaches them (HEADSET_DOCK).
+    headset_dock: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -2268,6 +2271,7 @@ class Brain:
             phone_apps=self.cfg.phone_apps,
             open_in=self.cfg.open_in,
             headset=self.cfg.headset,
+            headset_dock=self.cfg.headset_dock,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(

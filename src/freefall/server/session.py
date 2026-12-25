@@ -22,7 +22,7 @@ from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.utterance import clean_transcript, dock_heard, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK, TEXT_ROLES
 from ..brain.prompt import BACKGROUND_HINT, persona_from, phone_apps_from, plain_note
@@ -469,6 +469,7 @@ class Session:
         self.phone_apps = None
         self.open_in = False
         self.headset = False
+        self.headset_dock = False  # ... and the dock's (session.create `headset_dock`)
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -497,6 +498,7 @@ class Session:
         self.follows: list[asyncio.Task] = []
         self.follow_fragment = None  # (brain clock, words)
         self.follow_after = None  # (brain clock, request, outcome, said)
+        self.question_open = False  # that task ended on a question: the next words may be its answer
         self.follow_hint = None  # (request, outcome) for the brain of the task a follow-up starts
         self.spoke = ("", [])  # what the app's voice said by itself, for the next words (spoke.set)
         self.about = []  # the notifications the task being started is about
@@ -644,6 +646,9 @@ class Session:
         self.headset = data.get("headset_actions") is True
         if self.headset:
             log(f"session {self.id}: the client takes headset actions")
+        # It and its headset take dock_show and dock_hide too (an Elsewhere
+        # host since 2026-12-25; an older one refuses the two lines).
+        self.headset_dock = self.headset and data.get("headset_dock") is True
         if data.get("app_notes") is False:
             self.app_notes = False
         hand = data.get("hand", False)
@@ -813,6 +818,17 @@ class Session:
             except Exception:
                 raise exc from None
 
+    def words_meant(self, words: str) -> str:
+        """Spoken words with the dock's name put right (audio/utterance.py
+        dock_heard): only with a headset, and never the answer to a question
+        just asked, which may be the very words to write."""
+        if not self.headset or (self.question_open and self._follow_after()):
+            return words
+        meant = dock_heard(words)
+        if meant != words:
+            log("heard: a word that sounds like dock, in a command for it, is read as the dock")
+        return meant
+
     async def heard(self, text: str) -> None:
         """A transcript the app made on device after this brain could not
         transcribe the recording: the same path as this brain's own (noise
@@ -846,6 +862,7 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
+                text = self.words_meant(text)
                 if transcript is None:  # a follow-up has been sorted already
                     self.about = await self._asks_about(text)
                 try:
@@ -984,6 +1001,8 @@ class Session:
         # of this sentence, or a bare "oh wait", which asks for nothing itself.
         if earlier and kind in ("change", "add", "new", "about") and (sorted_.joined or follow.opens_correction(earlier)):
             words = f"{earlier} {words}"[: follow.MAX_WORDS_CHARS]
+        if kind in ("change", "add", "new"):
+            words = self.words_meant(words)
         if kind == "add" and scene.question:
             kind = "change"  # the question was about the step without it: never let an old yes cover the new wish
         if kind in ("change", "add"):
@@ -1021,13 +1040,24 @@ class Session:
         if b is not None:
             question = next((q for k, q in self.confirming.items() if k in self.pending), "")
             return follow.Scene(
-                True, getattr(b, "task", ""), list(b.confirmed), list(b.said), question, name=name, earlier=earlier
+                True,
+                getattr(b, "task", ""),
+                list(b.confirmed),
+                list(b.said),
+                question,
+                name=name,
+                earlier=earlier,
+                headset=self.headset,
             )
         after = self._follow_after()
-        spoke = {"spoke": self.spoke[0], "notices": [(n["app"], n["title"]) for n in self.spoke[1]]}
+        about = {
+            "spoke": self.spoke[0],
+            "notices": [(n["app"], n["title"]) for n in self.spoke[1]],
+            "headset": self.headset,
+        }
         if after is None:
-            return follow.Scene(self.turn_busy(), name=name, earlier=earlier, **spoke)
-        return follow.Scene(False, after[1], said=list(after[3]), outcome=after[2], name=name, earlier=earlier, **spoke)
+            return follow.Scene(self.turn_busy(), name=name, earlier=earlier, **about)
+        return follow.Scene(False, after[1], said=list(after[3]), outcome=after[2], name=name, earlier=earlier, **about)
 
     def follow_provider(self):
         """The planner's own model, asked with words only (never a picture)."""
@@ -1401,6 +1431,7 @@ class Session:
                 phone_apps=None if self.local else self.phone_apps,
                 open_in=not self.local and self.open_in,
                 headset=not self.local and self.headset,
+                headset_dock=not self.local and self.headset_dock,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
@@ -1663,6 +1694,7 @@ class Session:
                     )
                 self.remember(t, outcome)
                 self.follow_after = (self.clock.now(), t.title[:300], outcome[:400], b.said[-2:])
+                self.question_open = result.status == "asked"
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):

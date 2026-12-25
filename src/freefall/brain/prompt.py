@@ -229,6 +229,22 @@ HEADSET_SECTION = (
     "- These never touch this computer: never lock its screen (never win+l, ctrl+cmd+q or a lock menu), never move "
     "or close its windows for them, never type or click for them.\n"
 )
+# The dock (session.create `headset_dock`: this host and its headset take
+# dock_show and dock_hide), and the app's own words. What was said reaches the
+# model as speech-to-text wrote it, and the dock is the word it gets wrong most.
+HEADSET_DOCK = (
+    "- The headset has a dock, the bar of tools in front of them: new window, keyboard, magnifying glass, marker, paper, "
+    'checklist, the headset\'s microphone and the menu. Its actions are dock_show ("bring the dock over here", "where is '
+    'the dock?", "I need my tools") and dock_hide ("hide the dock", "put the dock away"). The dock is never a window: do '
+    "not use bring_window or bring_unlocked for it. After either write no say line, only done: the headset answers.\n"
+    "- The app's own words are dock, Elsa, Elsewhere, Travel Mode, Remote mode, checklist, marker and magnifying glass. "
+    'A spoken request is speech-to-text, and it often writes dock as "duck", "dog", "doc", "dark" or "talk". Where such a '
+    "word stands for something in their room that is to be shown, hidden, brought, put away or found, it is the dock: "
+    'take it so without asking ("bring the duck over here" is dock_show).\n'
+    "- A real dog or duck stays one: a question or a sentence about an animal is about the animal, and a doc that is "
+    "opened, read, written or closed is a document. Words they ask you to type, write, send or search for are "
+    'taken exactly as heard ("type my dog is barking").\n'
+)
 
 
 # Background mode acts inside one app at a time without the user's focus or
@@ -492,6 +508,7 @@ def system_prompt(
     phone_apps: tuple[str, ...] | None = None,
     open_in: bool = False,
     headset: bool = False,
+    headset_dock: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -524,6 +541,8 @@ def system_prompt(
     computer that is not a Mac the plain open lines too.
     headset: the client hands `headset "<action>"` lines to the user's
     headset (session.create `headset_actions`): the line and HEADSET_SECTION.
+    headset_dock: with `headset`, the client and its headset also take the
+    dock's two actions (session.create `headset_dock`): HEADSET_DOCK.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -546,7 +565,7 @@ def system_prompt(
         opening = open_in_section(platform, bool(phone_apps), hand)
     if headset and app_client and not guide:
         prompt = prompt.replace("wait MS ", HEADSET_LINE + "wait MS ", 1)
-        opening += HEADSET_SECTION
+        opening += HEADSET_SECTION + (HEADSET_DOCK if headset_dock else "")
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":

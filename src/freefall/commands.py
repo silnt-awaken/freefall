@@ -147,6 +147,9 @@ HEADSET_ACTIONS = (
     "checklist_clear_done",
     "checklist_trash",
     "checklist_restore",
+    # The dock, its bar of tools. Taught only to a client that said `headset_dock`.
+    "dock_show",
+    "dock_hide",
 )
 MAX_HEADSET_WHAT_CHARS = 200
 _QUOTED = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""

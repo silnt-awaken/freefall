@@ -279,7 +279,7 @@ def test_headset_lines_parse_and_are_taught_only_to_a_client_that_takes_them():
     long = "x" * 200
     assert parse_line(f'headset "checklist_add" "{long}"').args == {"action": "checklist_add", "what": long}
     assert parse_line('headset "checklist_change" "milk -> oat milk"').args["what"] == "milk -> oat milk"
-    p = system_prompt(platform="windows", app_client=True, headset=True)
+    p = system_prompt(platform="windows", app_client=True, headset=True, headset_dock=True)
     for action in HEADSET_ACTIONS:
         assert action in p, action
     assert 'headset "action" "what"' in p
