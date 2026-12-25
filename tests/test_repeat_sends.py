@@ -260,6 +260,11 @@ def test_return_after_typing_is_a_send_in_a_chat_task_in_any_app(task):
         ('open "WhatsApp"', None, True),
         ('open "web.whatsapp.com"', "chrome", True),
         ('open "web.whatsapp.com" in "Chrome"', "chrome", True),
+        # The prompt teaches full addresses: the host's name tells a chat, a word in the path tells nothing.
+        ('open "https://web.whatsapp.com"', "chrome", True),
+        ('open "https://web.whatsapp.com/send?phone=1" in "Chrome"', "chrome", True),
+        ('open "https://mail.google.com/mail/u/0"', None, True),
+        ('open "https://example.com/mail/messages"', "chrome", False),
         ('open "Notes"', "Slack", False),  # what the client reports never decides it, only the name asked for
     ],
 )

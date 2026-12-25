@@ -16,6 +16,7 @@ import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
+from urllib.parse import urlsplit
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -520,6 +521,20 @@ BROWSER_NAMES = (
 WINDOWS_HOSTS = frozenset({"explorer", "msedge", "chrome", "applicationframehost"})
 
 
+def opened_words(what: str) -> str | None:
+    """The words of an `open` that may name a chat or mail app: the words as
+    written, and of a web address with a scheme only its host's name
+    ("https://web.whatsapp.com/send" is "web.whatsapp.com"; a word in the
+    path names nothing). None for any other scheme (a mail draft)."""
+    if not SCHEME.match(what):
+        return what
+    try:
+        parts = urlsplit(what)
+    except ValueError:
+        return None
+    return parts.hostname if parts.scheme.lower() in ("http", "https") else None
+
+
 def program_name(name: str) -> str:
     """A reported app or program, to compare with another report: "WINWORD.EXE" is "winword"."""
     return name.strip().casefold().removesuffix(".exe")
@@ -740,7 +755,7 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # what the last `open "..."` that ran asked for, as the model wrote it
-        self._opened_text: str | None = None  # its first quoted words; None for a full URL
+        self._opened_text: str | None = None  # its first quoted words; of a full web address the host's name (opened_words)
         self._opened_program: str | None = None  # what the client says it opened; only helps the comparison
         self._front_doubted: set[str] = set()  # Windows: opened names a done was refused for once (_app_check)
         self.follows: list[str] = []  # what the user said while the run worked and meant it (follow)
@@ -1937,7 +1952,7 @@ class Brain:
             else:
                 self._opened = what
             self._opened_program = program
-            self._opened_text = None if SCHEME.match(what) else what
+            self._opened_text = opened_words(what)
             if self.cfg.background and res.opened_kind == "app":
                 # Background never brings an app forward, so the next
                 # screenshot still shows the old app in front. Without this a
