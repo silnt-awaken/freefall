@@ -33,6 +33,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, parse_line, quote
 from ..decide import Question, get_decider
+from ..open_links import is_link
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
@@ -1745,7 +1746,7 @@ class Session:
         return self.describe(t)
 
     def planner_after(self, command, decider, context):
-        """The planner for an instant `open` whose name is no app or folder
+        """The planner for an instant `open` by a name that could not be opened
         ("open YouTube"): it may know the address. `command`: that line. None
         when no model can take the request: no key, a scripted one that may not
         act here, or a client that shows its screen to no model (blank)."""
@@ -1760,7 +1761,7 @@ class Session:
                 return None
             b = self.brain(decider=decider, planning=True)
         except Exception as exc:
-            log(f"instant open: no app by that name, and no model to ask ({type(exc).__name__})")
+            log(f"instant open: the name could not be opened, and no model to ask ({type(exc).__name__})")
             return None
         finally:
             self.follow_hint, self.about = kept
@@ -1778,8 +1779,8 @@ class Session:
     async def run_instant(self, t, intent, decider=None, context=(None, [])):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called. Only an
-        `open` of a name the client does not know goes on to the planner, once:
-        a planned task never comes back here."""
+        `open` by name that could not be opened goes on to the planner, once: a
+        planned task never comes back here. A failed address stays a failure."""
         b = planner = None
         status = "stopped"
         try:
@@ -1827,12 +1828,12 @@ class Session:
                     )
                 )
                 code = why.split(":")[0]
-                if intent.kind == "open" and code == "open_not_found":
+                if intent.kind == "open" and code == "open_not_found" and not is_link(intent.text):
                     planner = self.planner_after(parse_line(lines[0]), decider, context)
                 if planner is not None:
                     status = "to_model"
                     self.stopped.discard(t.id)
-                    log(f"task {t.id}: no app by that name; the request goes to the model")
+                    log(f"task {t.id}: the name could not be opened; the request goes to the model")
                 else:
                     why = self.INSTANT_ERRORS.get(code, why)
                     await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])

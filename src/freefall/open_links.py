@@ -34,6 +34,12 @@ def instant_link(name: str) -> str | None:
     return None
 
 
+def is_link(name: str) -> bool:
+    """A web address or mail draft, with a scheme or without; not an app's name."""
+    name = name.strip()
+    return bool(SCHEME.match(name) or instant_link(name))
+
+
 def link_error(name: str) -> str | None:
     """Plain app and folder names are resolved by the client as before."""
     name = name.strip()

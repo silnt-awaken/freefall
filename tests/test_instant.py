@@ -771,7 +771,7 @@ def test_the_model_never_hands_a_name_back_to_the_instant_commands(monkeypatch):
     assert len(seen) == MAX_RECOVERIES + 1
 
 
-@pytest.mark.parametrize("case", ["open_failed", "blank", "scroll"])
+@pytest.mark.parametrize("case", ["open_failed", "blank", "scroll", "link", "spoken link"])
 def test_every_other_instant_failure_stays_instant(monkeypatch, case):
     as_brain_host(monkeypatch, "windows")
     seen = []
@@ -781,7 +781,9 @@ def test_every_other_instant_failure_stays_instant(monkeypatch, case):
         async with client("drive", decider="fake") as (ws, s):
             if case == "blank":  # the client shares no screen with a model
                 s.ring.newest().meta["blank"] = True
-            await send(ws, "input.text.append", text="scroll down" if case == "scroll" else "open YouTube")
+            # A failed address has nothing a model could add: it is the address.
+            said = {"scroll": "scroll down", "link": "open https://example.com/a", "spoken link": "Open Amazon.com."}
+            await send(ws, "input.text.append", text=said.get(case, "open YouTube"))
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await ack(ws, c, ok=False, error="open_failed" if case == "open_failed" else "open_not_found")
             assert "did not run" in (await until(ws, "error", code="instant"))["message"]

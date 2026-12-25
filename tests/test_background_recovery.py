@@ -21,7 +21,8 @@ import pytest
 from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
-from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, OPEN_IN_NOT_FOUND, RECOVERY_HINTS, recoverable
+from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
+from freefall.server.dispatch import OPEN_FAILED, OPEN_IN_FAILED, OPEN_LINK_FAILED
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
@@ -221,16 +222,17 @@ def test_in_drive_a_name_that_is_no_app_goes_back_to_the_planner(monkeypatch):
     asyncio.run(run())
     feedback = seen[1][1]
     assert 'open "YouTube account" did not run (open_not_found)' in feedback
-    assert RECOVERY_HINTS["open_not_found"] in feedback
-    for told in ("by its address", "click", "say"):
-        assert told in RECOVERY_HINTS["open_not_found"]
+    # The host gives this one answer for every open that failed: only what is known is said.
+    assert OPEN_FAILED in feedback and RECOVERY_HINTS["open_not_found"] not in feedback
+    for told in ("no such name, more than one, or it did not start", "by its address", "clicked", "could not be opened"):
+        assert told in OPEN_FAILED
 
 
 def test_in_drive_a_named_app_that_is_missing_is_said_not_replaced(monkeypatch):
     # The prompt's rule for `open ... in` (open_in_section): never another app.
     as_brain_host(monkeypatch, "windows")
     seen = []
-    planner(monkeypatch, [['open "netflix.com" in "Firefox"'], ['say "Firefox is not on this PC."']], seen)
+    planner(monkeypatch, [['open "netflix.com" in "Firefox"'], ['say "Firefox could not be opened."']], seen)
 
     async def run():
         async with client("drive", platform="windows", drive_consent=True, open_in=True) as (ws, s):
@@ -241,7 +243,33 @@ def test_in_drive_a_named_app_that_is_missing_is_said_not_replaced(monkeypatch):
 
     asyncio.run(run())
     feedback = seen[1][1]
-    assert OPEN_IN_NOT_FOUND in feedback and RECOVERY_HINTS["open_not_found"] not in feedback
+    assert OPEN_IN_FAILED in feedback and OPEN_FAILED not in feedback
+    # It may only have been slow: look once more, never open it twice, never call it missing.
+    for told in ("did not show in time", "Do not send the open again", "wait", "never that the app is missing"):
+        assert told in OPEN_IN_FAILED
+
+
+@pytest.mark.parametrize("line", ['open "https://example.com/x"', 'open "example.com"'])
+def test_in_drive_a_failed_address_is_not_answered_with_open_its_address(monkeypatch, line):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [[line], ['say "It could not be opened."']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="show me the example site")
+            await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], "open_not_found")
+            await until(ws, "computer.commands")
+
+    asyncio.run(run())
+    assert OPEN_LINK_FAILED in seen[1][1] and OPEN_FAILED not in seen[1][1]
+
+
+def test_background_keeps_its_own_advice_for_a_name_that_is_no_app():
+    # There another app's window can do the job without coming to the front.
+    for mode in ("background", "dry-run"):
+        assert "do the job in an app that is already open" in recoverable("open_not_found", mode, "open")
 
 
 def test_in_drive_the_names_that_are_no_app_are_capped_too(monkeypatch):
@@ -277,7 +305,7 @@ def test_recoverable_table_and_prompts():
         assert recoverable(error, "background") is None
         assert recoverable(error, "drive", "open") is None
     # Drive: an `open` that found nothing posted no input. That one, and no other.
-    assert recoverable("open_not_found", "drive", "open") == RECOVERY_HINTS["open_not_found"]
+    assert recoverable("open_not_found", "drive", "open") == OPEN_FAILED
     for error in set(RECOVERY_HINTS) - {"open_not_found"}:
         assert recoverable(error, "drive", "open") is None
     for verb in (None, "press", "click"):

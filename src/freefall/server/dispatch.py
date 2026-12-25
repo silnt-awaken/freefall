@@ -16,6 +16,7 @@ from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..open_links import is_link
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -406,9 +407,8 @@ OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
-    "open_not_found": "no app or folder has that name on this computer. A website is opened by its address "
-    '(open "https://example.com"); something on the page in front (an account, a tab, a button, a menu) is clicked; '
-    "an app needs its exact name. If none of these fits, tell the user with say.",
+    "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
+    "in an app that is already open.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -417,11 +417,20 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
 }
-# The same refusal of `open "..." in "App"`: the rule for it is in the prompt
-# (prompt.open_in_section), so this never suggests another way to open it.
-OPEN_IN_NOT_FOUND = (
-    "that app is not on this computer, or could not open it. Do not open it any other way: tell the user with say "
-    "that the app is not there and that you can use the default browser instead."
+# What the planner reads in Drive about an `open` that failed. A client may
+# answer open_not_found for every reason (an Elsewhere host does: no such name,
+# several matches, refused, not started, slow to show), so these say only what
+# is known. Background and Dry-run keep the hint above.
+OPEN_FAILED = (
+    "it could not be opened as an app or a folder (no such name, more than one, or it did not start). A website is "
+    'opened by its address (open "https://example.com"); something on the page in front (an account, a tab, a '
+    "button, a menu) is clicked. If neither fits, tell the user with say that it could not be opened."
+)
+OPEN_LINK_FAILED = "that address could not be opened. If the address is right, tell the user so with say."
+OPEN_IN_FAILED = (
+    "it did not show in time, or could not be started. Do not send the open again: write wait 3000 once and look at "
+    "the picture. If it is there, go on; if not, tell the user with say that it could not be opened, never that the "
+    "app is missing."
 )
 # Drive recovers from this one alone, and only as the answer to an `open`,
 # which posts no mouse or keyboard input.
@@ -443,16 +452,19 @@ def recoverable(error, mode, verb=None):
     if not isinstance(error, str):
         return None
     code = error.split(":")[0].strip()
-    if mode in ("background", "dry-run") or (mode == "drive" and verb == "open" and code == DRIVE_RECOVERY):
+    if mode in ("background", "dry-run"):
         return RECOVERY_HINTS.get(code)
-    return None
+    return OPEN_FAILED if mode == "drive" and verb == "open" and code == DRIVE_RECOVERY else None
 
 
 def refusal_feedback(cmd, error, hint):
     """What the planner reads about a refused line it may recover from."""
     code = error.split(":")[0].strip()
-    if code == "open_not_found" and cmd.args.get("app"):
-        hint = OPEN_IN_NOT_FOUND
+    if hint == OPEN_FAILED:  # Drive
+        if cmd.args.get("app"):
+            hint = OPEN_IN_FAILED
+        elif is_link(cmd.args["text"]):
+            hint = OPEN_LINK_FAILED
     return f"{cmd.raw} did not run ({code}): {hint}"
 
 
