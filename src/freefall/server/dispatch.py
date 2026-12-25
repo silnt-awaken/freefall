@@ -420,13 +420,18 @@ RECOVERY_HINTS = {
 # What the planner reads in Drive about an `open` that failed. A client may
 # answer open_not_found for every reason (an Elsewhere host does: no such name,
 # several matches, refused, not started, slow to show), so these say only what
-# is known. Background and Dry-run keep the hint above.
+# is known. Background and Dry-run keep the hint above, except for
+# `open "..." in "App"`, whose rule is the prompt's in every mode.
 OPEN_FAILED = (
-    "it could not be opened as an app or a folder (no such name, more than one, or it did not start). A website is "
+    "look at the picture: if it is showing, go on. If not, it could not be opened as an app or a folder (no such "
+    "name, more than one, or it did not start). A website is "
     'opened by its address (open "https://example.com"); something on the page in front (an account, a tab, a '
     "button, a menu) is clicked. If neither fits, tell the user with say that it could not be opened."
 )
-OPEN_LINK_FAILED = "that address could not be opened. If the address is right, tell the user so with say."
+OPEN_LINK_FAILED = (
+    "look at the picture: if it is showing, go on. If not, that address could not be opened; if it is right, tell "
+    "the user so with say."
+)
 OPEN_IN_FAILED = (
     "it did not show in time, or could not be started. Do not send the open again: write wait 3000 once and look at "
     "the picture. If it is there, go on; if not, tell the user with say that it could not be opened, never that the "
@@ -460,11 +465,10 @@ def recoverable(error, mode, verb=None):
 def refusal_feedback(cmd, error, hint):
     """What the planner reads about a refused line it may recover from."""
     code = error.split(":")[0].strip()
-    if hint == OPEN_FAILED:  # Drive
-        if cmd.args.get("app"):
-            hint = OPEN_IN_FAILED
-        elif is_link(cmd.args["text"]):
-            hint = OPEN_LINK_FAILED
+    if code == "open_not_found" and cmd.args.get("app"):
+        hint = OPEN_IN_FAILED
+    elif hint == OPEN_FAILED and is_link(cmd.args["text"]):  # Drive
+        hint = OPEN_LINK_FAILED
     return f"{cmd.raw} did not run ({code}): {hint}"
 
 

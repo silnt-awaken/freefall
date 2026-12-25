@@ -22,7 +22,7 @@ from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
-from freefall.server.dispatch import OPEN_FAILED, OPEN_IN_FAILED, OPEN_LINK_FAILED
+from freefall.server.dispatch import OPEN_FAILED, OPEN_IN_FAILED, OPEN_LINK_FAILED, refusal_feedback
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
@@ -264,6 +264,23 @@ def test_in_drive_a_failed_address_is_not_answered_with_open_its_address(monkeyp
 
     asyncio.run(run())
     assert OPEN_LINK_FAILED in seen[1][1] and OPEN_FAILED not in seen[1][1]
+
+
+@pytest.mark.parametrize("mode", ["background", "dry-run", "drive"])
+def test_a_named_app_that_did_not_open_reads_the_same_in_every_mode(mode):
+    named, plain = parse_line('open "netflix.com" in "Firefox"'), parse_line('open "Netflix"')
+    hint = recoverable("open_not_found", mode, "open")
+    assert OPEN_IN_FAILED in refusal_feedback(named, "open_not_found", hint)
+    assert hint in refusal_feedback(plain, "open_not_found", hint)
+    # Another refusal keeps its own hint.
+    other = RECOVERY_HINTS["off_target_app"]
+    assert other in refusal_feedback(named, "off_target_app", other)
+
+
+def test_a_slow_app_is_looked_for_before_anything_else():
+    # The host gives a slow start the same answer as a name nobody has.
+    for hint in (OPEN_FAILED, OPEN_LINK_FAILED):
+        assert hint.startswith("look at the picture: if it is showing, go on. If not, ")
 
 
 def test_background_keeps_its_own_advice_for_a_name_that_is_no_app():
