@@ -396,18 +396,19 @@ class WireSink(Executor):
         return result
 
 
-# Client refusals the planner can work around. Nothing was posted for any of
-# them, so another turn is safe. A safety denial, a failed post or anything
-# unknown still stops the task, and so does every refusal in Drive mode, where
-# the real pointer and keyboard are in play.
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 
+# Client refusals the planner can work around. Nothing was posted for any of
+# them, so another turn is safe. A safety denial, a failed post or anything
+# unknown still stops the task, and so does every refusal in Drive mode, where
+# the real pointer and keyboard are in play, but one (DRIVE_RECOVERY).
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
-    "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
-    "in an app that is already open.",
+    "open_not_found": "no app or folder has that name on this computer. A website is opened by its address "
+    '(open "https://example.com"); something on the page in front (an account, a tab, a button, a menu) is clicked; '
+    "an app needs its exact name. If none of these fits, tell the user with say.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -416,6 +417,15 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
 }
+# The same refusal of `open "..." in "App"`: the rule for it is in the prompt
+# (prompt.open_in_section), so this never suggests another way to open it.
+OPEN_IN_NOT_FOUND = (
+    "that app is not on this computer, or could not open it. Do not open it any other way: tell the user with say "
+    "that the app is not there and that you can use the default browser instead."
+)
+# Drive recovers from this one alone, and only as the answer to an `open`,
+# which posts no mouse or keyboard input.
+DRIVE_RECOVERY = "open_not_found"
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
@@ -427,11 +437,23 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
-def recoverable(error, mode):
-    """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+def recoverable(error, mode, verb=None):
+    """The planner hint for a client refusal it may recover from, else None.
+    verb: the refused line's, needed only in Drive (DRIVE_RECOVERY)."""
+    if not isinstance(error, str):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = error.split(":")[0].strip()
+    if mode in ("background", "dry-run") or (mode == "drive" and verb == "open" and code == DRIVE_RECOVERY):
+        return RECOVERY_HINTS.get(code)
+    return None
+
+
+def refusal_feedback(cmd, error, hint):
+    """What the planner reads about a refused line it may recover from."""
+    code = error.split(":")[0].strip()
+    if code == "open_not_found" and cmd.args.get("app"):
+        hint = OPEN_IN_NOT_FOUND
+    return f"{cmd.raw} did not run ({code}): {hint}"
 
 
 def client_to_session(at, frame):
@@ -601,11 +623,11 @@ class SessionBrain(Brain):
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
-            elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
+            elif (hint := recoverable(error, s.mode, cmd.verb)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
-                self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
+                self.feedback.append(refusal_feedback(cmd, error, hint))
             else:
                 self.killswitch.trigger(timing.extra.get("stop_reason") or "command failed or denied")
         elif cmd.verb == "note":

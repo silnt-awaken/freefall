@@ -5,8 +5,9 @@ planner's habit of opening Spotlight first (`press cmd+space`) came back from
 the client as `no_target_app`, and the task stopped on step 1. Now the app
 client's prompt says `open "Name"` instead of Spotlight, Background mode is
 explained every turn, and a client refusal that posted nothing goes back to
-the planner as feedback (twice in a row at most). Drive mode, safety denials
-and unknown errors still stop the task. System shortcuts such as cmd+space are
+the planner as feedback (twice in a row at most). Safety denials, unknown errors
+and, in Drive mode, every refusal but an `open` of an unknown name still stop
+the task. System shortcuts such as cmd+space are
 now refused in the brain before they reach the client (test_issue86_background_done),
 so these tests use another line the client refuses.
 
@@ -20,7 +21,7 @@ import pytest
 from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
-from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
+from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, OPEN_IN_NOT_FOUND, RECOVERY_HINTS, recoverable
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
@@ -172,6 +173,7 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
     [
         ("drive", "no_target_app"),  # the real pointer and keyboard: fail closed
         ("drive", "background_focus: focusing would steal the foreground"),  # never recovered in Drive
+        ("drive", "open_not_found"),  # an answer to an `open` only, and this line is a press
         ("background", "target_changed"),  # held input was released: not something to retry blindly
         ("background", "something new"),
     ],
@@ -193,6 +195,73 @@ def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
     assert len(seen) == 1
 
 
+def test_in_drive_a_name_that_is_no_app_goes_back_to_the_planner(monkeypatch):
+    # "Go to YouTube account" became `open "YouTube account"`: the task ended
+    # there, and the planner never learned why (the Elsewhere owner, 2026-12-24).
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [['open "YouTube account"', "press return"], ['open "https://www.youtube.com/account"', 'done "opened"']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="go to YouTube account")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == 'open "YouTube account"' and first["mode"] == "drive"
+            await refuse(ws, first, "open_not_found")
+            # The rest of that turn is dropped: its Return would go to the old window.
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert second["line"] == 'open "https://www.youtube.com/account"'
+            await ack(ws, second)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(run())
+    feedback = seen[1][1]
+    assert 'open "YouTube account" did not run (open_not_found)' in feedback
+    assert RECOVERY_HINTS["open_not_found"] in feedback
+    for told in ("by its address", "click", "say"):
+        assert told in RECOVERY_HINTS["open_not_found"]
+
+
+def test_in_drive_a_named_app_that_is_missing_is_said_not_replaced(monkeypatch):
+    # The prompt's rule for `open ... in` (open_in_section): never another app.
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [['open "netflix.com" in "Firefox"'], ['say "Firefox is not on this PC."']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True, open_in=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="open Netflix in Firefox")
+            await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], "open_not_found")
+            await until(ws, "computer.commands")
+
+    asyncio.run(run())
+    feedback = seen[1][1]
+    assert OPEN_IN_NOT_FOUND in feedback and RECOVERY_HINTS["open_not_found"] not in feedback
+
+
+def test_in_drive_the_names_that_are_no_app_are_capped_too(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [[f'open "Nothing {n}"'] for n in range(5)], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.max_turns = 10
+            await send(ws, "input.text.append", text="go to YouTube account")
+            for _ in range(MAX_RECOVERIES + 1):
+                await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], "open_not_found")
+            await until(ws, "task.updated", state="stopped")
+
+    asyncio.run(run())
+    assert len(seen) == MAX_RECOVERIES + 1
+
+
 def test_recoverable_table_and_prompts():
     assert recoverable("no_target_app", "background") == RECOVERY_HINTS["no_target_app"]
     assert recoverable("off_target_app", "background") and recoverable("open_not_found", "dry-run")
@@ -206,6 +275,14 @@ def test_recoverable_table_and_prompts():
         assert recoverable("no_target_app", mode) is None
     for error in ("stale_target", "open_failed", "", None, "deny"):
         assert recoverable(error, "background") is None
+        assert recoverable(error, "drive", "open") is None
+    # Drive: an `open` that found nothing posted no input. That one, and no other.
+    assert recoverable("open_not_found", "drive", "open") == RECOVERY_HINTS["open_not_found"]
+    for error in set(RECOVERY_HINTS) - {"open_not_found"}:
+        assert recoverable(error, "drive", "open") is None
+    for verb in (None, "press", "click"):
+        assert recoverable("open_not_found", "drive", verb) is None
+    assert recoverable("open_not_found", "guide", "open") is None
     # The terminal runner has no open command: its prompt is unchanged.
     assert "cmd+space opens Spotlight" in system_prompt(platform="macos")
     app = system_prompt(platform="macos", app_client=True)
