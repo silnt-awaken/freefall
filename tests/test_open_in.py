@@ -9,6 +9,7 @@ from freefall.brain.prompt import system_prompt
 from freefall.commands import HEADSET_ACTIONS, Command, Rejected, parse_line
 from freefall.config import Config
 from freefall.server.session import Session
+from test_brain import make
 
 
 def test_open_in_parses_with_the_app_and_keeps_the_raw_line():
@@ -48,6 +49,50 @@ def test_the_prompt_teaches_open_in_only_to_a_client_that_runs_it():
     assert "in \"Chrome\"" not in system_prompt(platform="windows", app_client=True)
     # Guide mode never acts.
     assert 'in "Chrome"' not in system_prompt(platform="windows", app_client=True, open_in=True, guide=True)
+
+
+def test_the_prompt_says_what_a_name_is_and_that_what_shows_is_not_opened_again():
+    # "Go to YouTube account" opened an app of that name, and "scroll down"
+    # with Netflix in front opened Netflix again (2026-12-24).
+    for platform in ("windows", "macos", "linux"):
+        p = system_prompt(platform=platform, app_client=True, open_in=True)
+        assert "A Name is an installed app or a folder, nothing else" in p
+        assert 'A website is opened by its address (open "https://youtube.com")' in p
+        assert "An account, tab, button or link on the page in front is clicked, never opened" in p
+        assert "act on the window in front: never open an app or a site that is already showing" in p
+    # A phone opens apps by its own list (phone_section), and never by a web address.
+    phone = system_prompt(platform="linux", app_client=True, open_in=True, phone_apps=("X",))
+    assert "is clicked, never opened" in phone and "that is already showing" in phone
+    assert "youtube.com" not in phone
+    # Only a client that runs these lines, and never in Guide mode.
+    for other in (dict(app_client=True), dict(app_client=True, open_in=True, guide=True)):
+        assert "never opened" not in system_prompt(platform="windows", **other)
+
+
+def test_after_open_in_the_named_app_is_the_one_that_must_be_in_front():
+    script = 'open "{what}" in "{app}"\ndone "opened"\n'
+    for what, app, front, right in (
+        ("netflix.com", "Chrome", "chrome", True),  # a correct done was refused: "netflix.com is not in front"
+        ("netflix.com", "Google Chrome", "chrome", True),
+        ("https://netflix.com", "Microsoft Edge", "msedge", True),  # Windows names the program
+        ("Downloads", "File Explorer", "explorer", True),
+        ("netflix.com", "Chrome", "Spotify", False),
+        ("https://netflix.com", "Chrome", "Spotify", False),
+    ):
+        brain, *_ = make(script.format(what=what, app=app), dry_run=False, verify_done=False)
+        brain.frontmost_app = lambda front=front: front
+        asyncio.run(brain.run("open Netflix"))
+        why = brain._app_check()
+        assert (why is None) is right, (what, app, front, why)
+        assert right or why.startswith('"Chrome" is not in front')
+
+
+def test_an_address_without_a_scheme_is_no_apps_name():
+    for what, name in (("netflix.com", None), ("github.com/trending", None), ("Notes", "Notes"), ("Notes.app", "Notes.app")):
+        brain, *_ = make(f'open "{what}"\ndone "opened"\n', dry_run=False, verify_done=False)
+        brain.frontmost_app = lambda: "Notes"
+        asyncio.run(brain.run("open it"))
+        assert brain._opened == name
 
 
 def test_session_create_reads_open_in():

@@ -43,7 +43,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
-from ..open_links import SCHEME
+from ..open_links import SCHEME, instant_link
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import (
@@ -512,6 +512,8 @@ def same_app(opened: str, front: str) -> bool:
     Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder."""
     a = opened.strip().lower().removesuffix(".app").strip()
     b = front.strip().lower().removesuffix(".app").strip()
+    if a == "microsoft edge" and b == "msedge":  # Windows names the program, not the app
+        return True
     return bool(a and b) and (a in b or b in a or b == "finder")
 
 
@@ -1899,8 +1901,13 @@ class Brain:
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
-            # A URL names a resource, not the browser or mail app that handles it.
-            if SCHEME.match(cmd.args["text"].strip()):
+            # A URL names a resource, not the browser or mail app that handles it,
+            # with a scheme or without ("netflix.com"). `open ... in "App"`
+            # names the app that must come to the front, whatever it opened.
+            what, app = cmd.args["text"].strip(), cmd.args.get("app")
+            if app:
+                self._opened = res.opened_app or app
+            elif SCHEME.match(what) or (not res.opened_app and instant_link(what)):
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
