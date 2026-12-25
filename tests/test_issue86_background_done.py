@@ -91,7 +91,10 @@ def test_same_app_matching():
     assert not same_app("Google Chrome", "Safari")
 
 
-def test_done_after_open_is_refused_while_another_app_is_in_front():
+def test_done_after_open_is_refused_while_another_app_is_in_front(monkeypatch):
+    # A Mac names the app in front, so its report stands every time. (Windows,
+    # where it is refused once: test_open_in.)
+    as_brain_host(monkeypatch, "macos")
     scripts = [
         'open "Google Chrome"\ndone "Opened Google Chrome."\n',
         'open "Google Chrome"\ndone "Opened Google Chrome."\n',

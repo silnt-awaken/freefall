@@ -163,8 +163,8 @@ def system_name(platform: str, phone: bool = False) -> str:
 
 def open_in_section(platform: str, phone: bool = False, hand: bool = False) -> str:
     """The rules of `open` for the planner: what a Name is, what shows is not
-    opened again, the named app wins (`open ... in`), a missing app is said
-    plainly, and another computer is never acted for.
+    opened again, the named app wins (`open ... in`), an app that did not
+    open is said plainly, and another computer is never acted for.
     hand: HAND_PROMPT says what to do about another computer instead."""
     system = system_name(platform, phone)
     other = (
@@ -186,12 +186,12 @@ def open_in_section(platform: str, phone: bool = False, hand: bool = False) -> s
         + names
         + "- An account, tab, button or link on the page in front is clicked, never opened.\n"
         "- Scroll, click, go back and the like act on the window in front: never open an app or a site that is "
-        "already showing.\n"
+        'already in front. An app that is open but behind is brought forward with open "Name".\n'
         '- When the user names the app ("open Netflix on Chrome", "in Firefox", "with Edge"), write '
         'open "<address>" in "<App>" with the app they named: never the default browser and never another app. '
         "Write the site's address (netflix.com), not its name.\n"
-        "- If that line fails (the app is not on this computer), do not open it any other way: say in one short "
-        "line that the app is not on this computer and that you can use the default browser instead, then done.\n"
+        "- If that line fails, do not open it any other way: look once more whether it came up, and if not say in "
+        "one short line that it could not be opened and that you can use the default browser instead, then done.\n"
         + other
     )
 
