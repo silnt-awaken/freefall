@@ -1837,6 +1837,9 @@ def _wait_for_pipe_end(stream) -> bool:
 
 def cmd_serve(args):
     from .server import serve
+    from .server.log_cap import cap_app_log
+
+    cap_app_log()  # before the first line: the start-up lines are kept
 
     cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
