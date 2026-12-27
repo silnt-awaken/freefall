@@ -381,7 +381,7 @@ Tools:
 | `freefall_stop` | Stop the planner and cancel pending commands |
 | `freefall_set_mode` | Switch between `dry-run`, `background`, `drive` and `guide` while idle |
 
-Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
+Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. A brain the app starts itself serves only the app: MCP clients cannot reach it. With no app connected, or no `freefall serve` of yours running, the MCP server captures the screen itself and runs in dry-run only.
 
 ## Use any model
 

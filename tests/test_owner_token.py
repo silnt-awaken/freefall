@@ -6,9 +6,11 @@ connect, the Rust clients, a remote client) can only make them stricter."""
 import asyncio
 import json
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
+from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 from test_server import client, send
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
@@ -75,30 +77,105 @@ def test_the_brain_proves_the_owner_token_only_to_the_app():
     asyncio.run(run())
 
 
-def test_mcp_control_still_reaches_the_apps_session(monkeypatch):
-    """MCP reaches the app's brain over the owner-only control channel, not a
-    WebSocket session, so closing every other session leaves it working."""
+async def _serving(monkeypatch, path, token):
+    """The real serve() on a free loopback port and `path`: the task, its hub
+    and its port, once it listens and the control channel is up or skipped."""
+    from freefall import server
+
+    hubs, ports, real_listen = [], [], server.listen
+
+    class RecordingHub(server.Hub):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            hubs.append(self)
+
+    @asynccontextmanager
+    async def capture_port(*args, **kwargs):
+        async with real_listen(*args, **kwargs) as listener:
+            ports.append(listener.sockets[0].getsockname()[1])
+            yield listener
+
+    monkeypatch.setattr(server, "Hub", RecordingHub)
+    monkeypatch.setattr(server, "listen", capture_port)
+    monkeypatch.setattr(server, "socket_path", lambda _port: path)
+    if token is None:
+        monkeypatch.delenv(OWNER_TOKEN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(OWNER_TOKEN_ENV, token)
+    task = asyncio.create_task(server.serve("127.0.0.1", 0, Config(provider="fake", decider="fake")))
+    async with asyncio.timeout(5):
+        while not ports or (token is None and not path.exists()):
+            assert not task.done(), task
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.2)  # long enough for a control server that should not be there
+    return task, hubs[0], ports[0]
+
+
+@pytest.mark.parametrize("leftover", [False, True])
+def test_a_brain_an_app_started_has_no_control_channel(monkeypatch, leftover):
+    """The control channel hands out the newest screen picture and starts
+    tasks, and on a Mac nothing but the user id guards it. A brain with an
+    owner token serves that app only, so it opens no such channel, and a file
+    an earlier brain left under this port is gone too."""
     from freefall import mcp, server
 
+    async def no_control(*_a, **_kw):
+        raise AssertionError("a control server was started")
+
     async def run():
-        hub = Hub(Config(provider="fake", decider="fake"), owner_token=APP_OWNER_TOKEN)
         with socket_dir() as tmp:
             path = Path(tmp) / "control"
-            if sys.platform == "win32":
-                control = await server._start_windows_control(hub, path)
-            else:
-                control = await asyncio.start_unix_server(hub.control, str(path))
+            if leftover:
+                path.write_text('{"port": 1, "token": "old"}', encoding="utf-8")
+            monkeypatch.setattr(server, "_start_windows_control", no_control)
+            monkeypatch.setattr(asyncio, "start_unix_server", no_control, raising=False)
+            task, hub, port = await _serving(monkeypatch, path, APP_OWNER_TOKEN)
+            try:
+                assert not task.done(), task
+                assert hub.owner_only and not path.exists()
+                # What an MCP client or brain_ctl.py does finds nobody there.
+                if sys.platform == "win32":
+                    assert await mcp.Bridge._open_windows(path) is None
+                else:
+                    with pytest.raises(FileNotFoundError):
+                        await asyncio.open_unix_connection(str(path))
+                # The app itself is served as before.
+                async with connect(f"ws://127.0.0.1:{port}/v1/session", proxy=None) as app:
+                    data = {"modes": ["dry-run"], **owner_fields()}
+                    await app.send(json.dumps({"type": "session.create", "data": data}))
+                    async with asyncio.timeout(3):
+                        assert json.loads(await app.recv())["type"] == "session.created"
+                assert not path.exists()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_mcp_control_reaches_the_session_of_a_brain_started_by_hand(monkeypatch):
+    """`freefall serve` in a terminal has no owner token: MCP clients and
+    app/scripts/brain_ctl.py reach the connected app through it."""
+    from freefall import mcp
+
+    async def run():
+        with socket_dir() as tmp:
+            path = Path(tmp) / "control"
+            task, hub, port = await _serving(monkeypatch, path, None)
             monkeypatch.setattr(mcp, "socket_path", lambda _port: path)
-            async with control, ws_connection(hub.websocket, tmp + "/ws") as app:
-                await app.send(json.dumps({"type": "session.create", "data": {"modes": ["dry-run"], **owner_fields()}}))
-                async with asyncio.timeout(3):
-                    assert json.loads(await app.recv())["type"] == "session.created"
-                assert (await _create(hub)).code == 1008  # a stranger is refused; the app stays the only session
-                bridge = mcp.Bridge()
-                assert await bridge.call("tasks") == []
-                assert bridge.local is None  # the app's session answered, not a local fallback
-                assert await bridge.call("set_mode", mode="dry-run") == {"mode": "dry-run"}
-                assert len(hub.sessions) == 1
+            try:
+                async with connect(f"ws://127.0.0.1:{port}/v1/session", proxy=None) as app:
+                    await app.send(json.dumps({"type": "session.create", "data": {"modes": ["dry-run"]}}))
+                    async with asyncio.timeout(3):
+                        assert json.loads(await app.recv())["type"] == "session.created"
+                    bridge = mcp.Bridge()
+                    assert await bridge.call("tasks") == []
+                    assert bridge.local is None  # the app's session answered, not a local fallback
+                    assert await bridge.call("set_mode", mode="dry-run") == {"mode": "dry-run"}
+                    assert len(hub.sessions) == 1
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
 

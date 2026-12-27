@@ -4,6 +4,12 @@ POSIX uses a unix socket in ~/.freefall (0700). Windows has no asyncio unix
 server, so there the control channel is a loopback TCP port; its port and a
 random per-run token go to ~/.freefall/control-<port>.json, protected by the
 user profile's ACLs, and every request must carry that token.
+
+Only a brain started by hand has the control channel. A brain an app started
+(it has an owner token) serves that app alone and opens none: the channel hands
+out the newest screen picture and starts tasks on the user's keys, and the unix
+socket asks only for the same user, so any of the user's programs could go
+around the screen permission it was never given.
 """
 
 import asyncio
@@ -18,6 +24,7 @@ import secrets
 import struct
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
@@ -293,8 +300,14 @@ def ws_logger() -> logging.Logger:
 
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
-    path = socket_path(port)
+    path = None if hub.owner_only else socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+        if path is None:
+            # The port is ours now, so a control file under it is a leftover.
+            with suppress(OSError):
+                socket_path(port).unlink(missing_ok=True)
+            print("control channel: off (this brain serves only the app that started it)", flush=True)
+            await asyncio.Future()
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:
