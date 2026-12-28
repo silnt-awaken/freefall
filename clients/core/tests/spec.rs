@@ -21,12 +21,17 @@ fn spec() -> Value {
     }
 }
 
+/// Events only another client has (x-client: the Elsewhere host) are not these clients'.
+fn ours(def: &Value) -> bool {
+    def["x-client"].is_null()
+}
+
 fn events(spec: &Value, direction: &str) -> BTreeSet<String> {
     spec["$defs"]
         .as_object()
         .unwrap()
         .values()
-        .filter(|d| d["x-direction"] == direction)
+        .filter(|d| d["x-direction"] == direction && ours(d))
         .flat_map(|d| d["x-events"].as_array().cloned().unwrap_or_default())
         .map(|e| e.as_str().unwrap().to_string())
         .collect()
@@ -224,7 +229,7 @@ fn every_brain_example_parses() {
     let s = spec();
     let mut parsed = 0;
     for (name, def) in s["$defs"].as_object().unwrap() {
-        if def["x-direction"] != "brain-to-client" {
+        if def["x-direction"] != "brain-to-client" || !ours(def) {
             continue;
         }
         for kind in def["x-events"].as_array().into_iter().flatten() {
