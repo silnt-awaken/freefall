@@ -232,6 +232,23 @@ HEADSET_SECTION = (
     "- These never touch this computer: never lock its screen (never win+l, ctrl+cmd+q or a lock menu), never move "
     "or close its windows for them, never type or click for them.\n"
 )
+# The checklist's Start and Later (session.create `headset_start`: this host
+# and its headset take checklist_start and checklist_later). The words seldom
+# say "checklist", and "start" is also how people open an app.
+HEADSET_START = (
+    "- The checklist shows what the user is on now, what is next and what is done. checklist_start puts a thing under "
+    'now, beside what is there ("start the login page", "I\'m on the dentist now", "start the next one"); '
+    'checklist_later puts it back under next ("put the dentist off", "the login page can wait"): headset '
+    '"checklist_start" "login page", headset "checklist_later" "dentist", again one line for each thing. People say '
+    'these without the word checklist: take them so when they are about something to get done. "Start" with an app, a '
+    "game, a video, a timer or something on the screen is for this computer. Starting a thing or putting it off never "
+    "adds it, checks it off or removes it.\n"
+)
+# An older host refuses the two lines.
+HEADSET_NO_START = (
+    "- You cannot start a thing on the checklist or put it off for later yet. Asked for that, write no headset line and "
+    "do nothing else: only say in one short line that you cannot do it yet, then done.\n"
+)
 # The dock (session.create `headset_dock`: this host and its headset take
 # dock_show and dock_hide), and the app's own words. What was said reaches the
 # model as speech-to-text wrote it, and the dock is the word it gets wrong most.
@@ -512,6 +529,7 @@ def system_prompt(
     open_in: bool = False,
     headset: bool = False,
     headset_dock: bool = False,
+    headset_start: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -546,6 +564,8 @@ def system_prompt(
     headset (session.create `headset_actions`): the line and HEADSET_SECTION.
     headset_dock: with `headset`, the client and its headset also take the
     dock's two actions (session.create `headset_dock`): HEADSET_DOCK.
+    headset_start: with `headset`, they also take the checklist's Start and
+    Later (session.create `headset_start`): HEADSET_START, else HEADSET_NO_START.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -568,7 +588,8 @@ def system_prompt(
         opening = open_in_section(platform, bool(phone_apps), hand)
     if headset and app_client and not guide:
         prompt = prompt.replace("wait MS ", HEADSET_LINE + "wait MS ", 1)
-        opening += HEADSET_SECTION + (HEADSET_DOCK if headset_dock else "")
+        opening += HEADSET_SECTION + (HEADSET_START if headset_start else HEADSET_NO_START)
+        opening += HEADSET_DOCK if headset_dock else ""
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":

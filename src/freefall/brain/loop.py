@@ -282,6 +282,9 @@ class BrainConfig:
     # That client and its headset also take the dock's actions
     # (session.create `headset_dock`): the prompt teaches them (HEADSET_DOCK).
     headset_dock: bool = False
+    # They also take the checklist's Start and Later (session.create
+    # `headset_start`): HEADSET_START, else HEADSET_NO_START.
+    headset_start: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -486,8 +489,14 @@ HEADSET_THING = re.compile(
 )
 HEADSET_DEED = re.compile(
     r"\b(?:add|put|write|jot|note|stick|include|check|tick|cross|mark|uncheck|remove|take|delete|clear|change|"
-    r"rename|update|show|open|bring|pull|get|hide|close|throw|restore|turn|switch|enable|disable|start|stop)\b",
+    r"rename|update|show|open|bring|pull|get|hide|close|throw|restore|turn|switch|enable|disable|start|begin|stop|"
+    r"postpone|can wait)\b",
     re.IGNORECASE,
+)
+# Of these, starting a thing on the checklist and putting it off: an older
+# client takes no line for it (`BrainConfig.headset_start`).
+HEADSET_START_WISH = re.compile(
+    r"\b(?:start(?! (?:the )?travel mode)|begin|postpone|can wait|put\b.*\boff)\b", re.IGNORECASE
 )
 # What comes before the request itself: her name, a greeting, a "please".
 REQUEST_LEAD = re.compile(r"^\W*(?:(?:hey|hi|ok|okay|so|um|uh|and|please|elsa)\b\W*)+", re.IGNORECASE)
@@ -912,7 +921,7 @@ class Brain:
         heard = " It was acknowledged aloud already: do not say so again." if acknowledged else ""
         self.follows.append(words)
         self.transcript.append(words)
-        if self.cfg.headset and headset_task(words):
+        if self._owes_headset(words):
             self._headset_owed, self._headset_refused = True, False
         # Verbatim, for the gate and the check of done as well as the planner.
         self.task = f'{self.task}\nThen the user said, while you worked: "{words}"'
@@ -2303,6 +2312,7 @@ class Brain:
             open_in=self.cfg.open_in,
             headset=self.cfg.headset,
             headset_dock=self.cfg.headset_dock,
+            headset_start=self.cfg.headset_start,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -2760,6 +2770,14 @@ class Brain:
             # asked to show something: the drawing and its answer are the reply.
             return False
         return not (self._spoke and QUESTION_TASK.search(task))
+
+    def _owes_headset(self, task: str) -> bool:
+        """The task takes a headset line, and the client takes that line: made
+        to write one for a start it does not take, the model would add the
+        thing or check it off instead."""
+        if not self.cfg.headset or not headset_task(task):
+            return False
+        return self.cfg.headset_start or not HEADSET_START_WISH.search(task)
 
     def _headset_left_out(self) -> bool:
         """Done, but the user asked for something only the headset does and no
@@ -3250,7 +3268,7 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
-        self._headset_owed = self.cfg.headset and headset_task(task)
+        self._headset_owed = self._owes_headset(task)
         self._run_start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
