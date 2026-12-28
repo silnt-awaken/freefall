@@ -1,0 +1,31 @@
+# What every game in the catalog shares: the phone, the planner, the judge and where their keys are.
+# A game.toml starts with `include = ["common.toml"]` and adds its own page, notes and goals. Tables
+# merge key by key; a game's own goals, services or lists replace these.
+#
+# One run at a time: every game plays on the one simulator, and a second run is refused.
+
+[device]
+name = "Playtest iPhone"
+type = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
+runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-3"
+scale = 3
+orientation = "portrait"   # or "landscape-left", "landscape-right": how the game wants the phone held
+
+[bot]
+# The planner: Claude Haiku 5.5 on the bot's own Anthropic API key (billed per use, about $0.40 an
+# hour of play), so playtests never use up a Claude plan's limits. Low effort keeps each move quick.
+# max_tokens is for the command lines alone: Freefall adds the room Claude 5 needs to think.
+planner = "anthropic:claude-haiku-5-5"
+effort = "low"
+max_tokens = 600
+# The judge: Jev (TypeSafe) checks every turn whether the goal is really done, whether the bot is
+# making progress and whether the hero is in danger, and whether a bug the bot reports is real.
+# About half a second a turn.
+decider = "jev"
+# Keys are read from a file on this machine (NAME=value lines, mode 600), never from the repo; only
+# their names are logged. A game whose keys are in other files gives its own list.
+env_file = ["~/.freefall/playtest/keys.env"]
+env_keys = ["TYPESAFE_API_KEY", "ANTHROPIC_API_KEY"]
+
+[oracles]
+stuck_turns = 6

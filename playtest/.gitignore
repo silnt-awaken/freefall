@@ -1,2 +1,4 @@
 .venv/
 runs/
+# Debug logs the games' own servers leave beside their config
+games/**/*-debug.log

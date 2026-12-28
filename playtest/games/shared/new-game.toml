@@ -1,0 +1,46 @@
+# My Game for the bot playtester. The phone, planner and judge are in games/shared/common.toml.
+#
+#   make playtest-doctor GAME=<this folder's name>              check the setup without playing
+#   make playtest GAME=<this folder's name> MINUTES=30          play unattended
+#   make playtest-verify GAME=<this folder's name> TASK=<task>  verify one task: pass or fail
+
+include = ["common.toml"]
+
+[game]
+title = "My Game"
+kind = ""                             # "puzzle", "racing": shown by `make playtest-list`
+url = "http://localhost:3000/"        # the page the bot opens in Safari
+# repo = "~/dev/my-game"              # the game's code on this machine ("../.." from this file's folder, say); {repo} below
+# What the bot is told about the game's state each turn: JS that returns JSON. Read only.
+# state_probe = "JSON.stringify({ score: window.myGame && myGame.score })"
+
+# The game's own server, started for a run and stopped after it (one already on the port is reused).
+# [[services]]
+# name = "game-server"
+# cmd = ["npm", "run", "dev"]
+# cwd = "{repo}"
+# port = 3000
+# ready = "ready"                     # a pattern in its output that says it is up
+
+[bot]
+notes = '''
+What a new player needs to know: the controls, the first screens, what is normal and not a bug.
+'''
+
+# What the bot tries when it plays without a task, in order and then again. `until`: JS that is true
+# once the goal is reached; `progress`: JS whose value changes when there was progress. With neither,
+# the judge decides from the screen.
+[[goals]]
+text = "Play the game as a new player would."
+minutes = 10
+
+# A task verifies one piece of work. It is a file of its own, tasks/<name>.toml:
+#
+#   text = "A player can start a game."
+#   [[goals]]
+#   text = "Press Start and wait until the game begins."
+#   until = "!!(window.myGame && myGame.running)"
+#   minutes = 5
+#
+# It passes when every goal's check is seen becoming true while the bot plays (one already true at the
+# start counts only with `already_ok = true`), and fails when a goal runs out of time.

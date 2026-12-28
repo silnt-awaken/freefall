@@ -2,10 +2,13 @@
 
 A service already on its port is left exactly as it is (it may be the user's own
 session): the harness never stops or restarts what it did not start.
+
+Games share the simulator and often their servers, so a simulator has one run at a time (only_run).
 """
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import re
@@ -14,11 +17,32 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
-from .profile import Service
+from .profile import ProfileError, Service
 
 log = logging.getLogger("playtest.services")
+
+
+@contextmanager
+def only_run(simulator: str, what: str) -> Iterator[None]:
+    """Hold the simulator for one run. A second one would drive the same phone and stop the first one's
+    servers, so it is refused with what is running. The lock goes with the process, however it ends."""
+    folder = Path.home() / ".freefall" / "playtest" / "locks"
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / (re.sub(r"[^A-Za-z0-9-]+", "-", simulator) + ".lock"), "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.seek(0)
+            raise ProfileError(f"{simulator} is in use by a run of {f.read().strip() or 'another game'}") from None
+        f.truncate(0)
+        f.write(f"{what}, since {datetime.now():%H:%M} (pid {os.getpid()})")
+        f.flush()
+        yield
 
 
 def listening(port: int) -> bool:

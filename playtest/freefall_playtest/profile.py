@@ -1,8 +1,13 @@
-"""A game's playtest profile: one TOML file that lives in the game's own repo.
+"""A game's playtest profile: one TOML file, in the catalog (catalog.py) or anywhere else.
 
 Everything game-specific is here (how to start it, where it runs, what the bot
 is told, what it should try, what counts as a bug), so the harness itself
-works for any game. Games of one repo can share a file (`include = ["common.toml"]`).
+works for any game. Games can share a file (`include = ["common.toml"]`): it is looked for beside the
+profile, then in the `shared` folder of its catalog, then in the playtester's own `games/shared`.
+
+A game whose code is somewhere else on this machine says where (`[game] repo = "~/dev/my-game"`);
+`{repo}` in a service's cmd, cwd or env stands for that folder. Any other path is read from the folder
+of the file it is written in.
 
 A *task* (`load_task`) is a smaller TOML for verifying one piece of work: its goals replace the
 profile's, they run once in order, and the run ends with a pass or fail verdict.
@@ -20,6 +25,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 log = logging.getLogger("playtest.profile")
+
+GAMES = Path(__file__).resolve().parent.parent / "games"  # the catalog in this repo
+GAME_FILE = "game.toml"  # a catalog game's profile; its folder's name is the game's name
+REPO = "{repo}"
 
 
 class ProfileError(ValueError):
@@ -98,13 +107,16 @@ class Profile:
     console_ignore: list[re.Pattern]
     services: list[Service] = field(default_factory=list)
     storage: dict = field(default_factory=dict)  # [storage]: region, bucket, env_file, keep_local_video
+    title: str = ""
+    kind: str = ""  # "puzzle", "racing": shown in the catalog's list
+    repo: Path | None = None  # the game's own code on this machine; `{repo}` in a service
 
     @property
     def rotation(self) -> int:
         return {"portrait": 0, "landscape-left": 270, "landscape-right": 90}[self.orientation]
 
 
-def _account(name: str, spec: dict) -> dict[str, str]:
+def _account(name: str, spec: dict, make: bool = True) -> dict[str, str]:
     """Throwaway test credentials for a local sign-in emulator, made once and kept per machine.
 
     They are never real: the profile must say the sign-in is an emulator (`account.emulator = true`).
@@ -114,6 +126,8 @@ def _account(name: str, spec: dict) -> dict[str, str]:
         return {}
     if not spec.get("emulator"):
         raise ProfileError("account: only emulator (throwaway) accounts are supported; set account.emulator = true")
+    if not make:  # the profile is only being looked at: nothing is written
+        return {}
     folder = Path.home() / ".freefall" / "playtest" / name
     folder.mkdir(parents=True, exist_ok=True)
     f = folder / "account.json"
@@ -215,10 +229,34 @@ def _merge(base: dict, over: dict) -> dict:
     return out
 
 
-def _read_with_includes(p: Path, seen: tuple[Path, ...] = ()) -> dict:
-    """Read a profile; `include = ["common.toml"]` (paths beside it) is read first and the profile laid over it.
+def _included(p: Path, name: str) -> Path:
+    """Where `include = ["name"]` in the file `p` points: beside it, its catalog's shared folder, then ours."""
+    places = [p.parent / name, p.parent.parent / "shared" / name, GAMES / "shared" / name]
+    return next((x for x in places if x.is_file()), places[0]).resolve()
 
-    Lets the games of one repo share their servers, account, oracles and storage, so they cannot drift apart.
+
+def _anchor_paths(d: dict, folder: Path) -> None:
+    """Relative paths are read from the folder of the file they are written in, wherever that is included."""
+    for s in d.get("services", []):
+        if isinstance(s, dict) and REPO not in str(s.get("cwd", "")):
+            s["cwd"] = str((folder / Path(str(s.get("cwd", "."))).expanduser()).resolve())
+    game = d.get("game")
+    if isinstance(game, dict) and game.get("repo"):
+        game["repo"] = str((folder / Path(str(game["repo"])).expanduser()).resolve())
+
+
+def _in_repo(value: str, repo: Path | None, service: str) -> str:
+    if REPO not in value:
+        return value
+    if repo is None:
+        raise ProfileError(f"service {service}: uses {REPO}, but the profile has no game.repo")
+    return value.replace(REPO, str(repo))
+
+
+def _read_with_includes(p: Path, seen: tuple[Path, ...] = ()) -> dict:
+    """Read a profile; `include = ["common.toml"]` (see _included) is read first and the profile laid over it.
+
+    Lets games share their servers, account, oracles and storage, so they cannot drift apart.
     """
     if p in seen:
         raise ProfileError(f"include loop: {' -> '.join(str(x.name) for x in (*seen, p))}")
@@ -233,21 +271,29 @@ def _read_with_includes(p: Path, seen: tuple[Path, ...] = ()) -> dict:
     inc = d.pop("include", [])
     if isinstance(inc, str):
         inc = [inc]
+    _anchor_paths(d, p.parent)
     merged: dict = {}
     for i in inc:
-        merged = _merge(merged, _read_with_includes((p.parent / i).resolve(), (*seen, p)))
+        merged = _merge(merged, _read_with_includes(_included(p, i), (*seen, p)))
     if inc:
         log.debug("profile %s includes %s", p.name, ", ".join(inc))
     return _merge(merged, d)
 
 
-def load(path: str | Path) -> Profile:
+def load(path: str | Path, *, repo: str | Path | None = None, look: bool = False) -> Profile:
+    """Read a profile. `repo`: use this copy of the game's code (a worktree, say) instead of the
+    profile's own. `look`: only read it; the test account is not made."""
     p = Path(path).expanduser().resolve()
     if not p.exists():
         raise ProfileError(f"no profile at {p}")
     d = _read_with_includes(p)
     root = p.parent
-    name = d.get("name") or p.stem
+    if p.name == GAME_FILE:
+        name = root.name
+        if d.get("name", name) != name:
+            raise ProfileError(f"{p}: a catalog game is named by its folder ({name}); remove name = {d['name']!r}")
+    else:
+        name = d.get("name") or p.stem
 
     dev = d.get("device", {})
     orient = dev.get("orientation", "portrait")
@@ -256,18 +302,21 @@ def load(path: str | Path) -> Profile:
     game = d.get("game", {})
     if "url" not in game:
         raise ProfileError("game.url is required")
+    code = repo or game.get("repo")
+    code = Path(code).expanduser().resolve() if code else None
 
     services = []
     for s in d.get("services", []):
         cmd = s.get("cmd")
         if not cmd or not isinstance(cmd, list) or "port" not in s:
             raise ProfileError(f"service {s.get('name', '?')}: needs cmd (a list) and port")
+        svc = s.get("name", cmd[0])
         services.append(
             Service(
-                name=s.get("name", cmd[0]),
-                cmd=cmd,
-                cwd=(root / s.get("cwd", ".")).resolve(),
-                env={k: str(v) for k, v in s.get("env", {}).items()},
+                name=svc,
+                cmd=[_in_repo(str(c), code, svc) for c in cmd],
+                cwd=Path(_in_repo(s["cwd"], code, svc)).resolve(),
+                env={k: _in_repo(str(v), code, svc) for k, v in s.get("env", {}).items()},
                 port=int(s["port"]),
                 ready=s.get("ready", ""),
             )
@@ -307,7 +356,7 @@ def load(path: str | Path) -> Profile:
         env_file=[bot["env_file"]] if isinstance(bot.get("env_file"), str) else list(bot.get("env_file", [])),
         effort=str(bot.get("effort", "")),
         env_keys=list(bot.get("env_keys", [])),
-        account=_account(name, d.get("account", {})),
+        account=_account(name, d.get("account", {}), make=not look),
         state_probe=game.get("state_probe", "").strip(),
         account_emulator_url=_emulator_url(d.get("account", {})),
         account_project=str(d.get("account", {}).get("project", "")),
@@ -316,4 +365,7 @@ def load(path: str | Path) -> Profile:
         console_ignore=[re.compile(x) for x in oracle.get("console_ignore", [])],
         services=services,
         storage=dict(d.get("storage", {})),
+        title=str(game.get("title", "")) or name,
+        kind=str(game.get("kind", "")),
+        repo=code,
     )

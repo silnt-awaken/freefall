@@ -25,7 +25,10 @@ help:
 	@echo "make ci          the merge gate: lint, schema, tests with coverage, Rust, Swift, security (what CI runs)"
 	@echo "make fmt         format Python (ruff) and Rust (cargo fmt), and apply safe lint fixes"
 	@echo "make clean       remove .venv and build output"
-	@echo "make playtest PROFILE=game.toml [MINUTES=30]  unattended bot playtest in the iOS Simulator (playtest/)"
+	@echo "make playtest-list    the games the playtester knows and their tasks (playtest/games/ and linked folders)"
+	@echo "make playtest-link DIR=path  use the games kept in another repo on this machine"
+	@echo "make playtest GAME=name [MINUTES=30]  unattended bot playtest in the iOS Simulator (playtest/)"
+	@echo "make playtest-verify GAME=name TASK=name  verify one piece of a game's work: pass or fail"
 
 app:
 	FREEFALL_SIGNING=stable scripts/install.sh
@@ -346,31 +349,54 @@ bench-report: venv
 
 
 # Unattended bot playtester (playtest/): plays a game in the iOS Simulator with a Freefall planner.
-# PROFILE is a game's own playtest profile (a .toml in the game's repo); MINUTES how long to play.
+# GAME is a game's name in the catalog (`make playtest-list`): a folder in playtest/games/, or in a folder of
+# another repo linked on this machine (`make playtest-link DIR=path`). `make playtest-new GAME=name` adds
+# one, IN=path in another repo. PROFILE is a path to a profile kept anywhere else instead.
+# TASK is a task's name in the game's tasks folder, or a path; MINUTES how long to play; REPO another
+# copy of the game's code (a worktree) to test.
 PROFILE ?=
+GAME ?=
+TASK ?=
 MINUTES ?= 30
 PT_ENV := PYTHONPATH=playtest
-.PHONY: playtest-setup playtest-doctor playtest playtest-report playtest-test playtest-verify playtest-serve
+PT_GAME = $(or $(PROFILE),$(GAME))
+PT_RUN = $(PT_ENV) $(PY) -m freefall_playtest run "$(PT_GAME)" --minutes $(MINUTES) \
+	$(if $(PLANNER),--planner "$(PLANNER)") $(if $(REPO),--repo "$(REPO)") $(if $(FRESH),--clear-storage)
+define PT_NEEDS_GAME
+@test -n "$(PT_GAME)" || (echo "usage: make $@ GAME=name (see make playtest-list) or PROFILE=/path/to/profile.toml$(1)" && exit 2)
+@test -z "$(PROFILE)" -o -z "$(GAME)" || (echo "give GAME or PROFILE, not both" && exit 2)
+endef
+.PHONY: playtest-list playtest-link playtest-new playtest-setup playtest-doctor playtest playtest-report playtest-test playtest-verify playtest-serve
 playtest-setup: $(PY)
 	@command -v idb_companion >/dev/null || brew install facebook/fb/idb-companion
 	@command -v ios_webkit_debug_proxy >/dev/null || brew install ios-webkit-debug-proxy
 	@test -x playtest/.venv/bin/idb || (uv venv -q --python 3.12 playtest/.venv && uv pip install -q --python playtest/.venv/bin/python fb-idb)
 	@echo "playtest: idb, idb_companion and ios_webkit_debug_proxy are ready"
+playtest-list: $(PY)
+	@$(PT_ENV) $(PY) -m freefall_playtest list
+playtest-link: $(PY)
+	@test -n "$(DIR)" || (echo "usage: make playtest-link DIR=/path/to/a/folder/of/games" && exit 2)
+	@$(PT_ENV) $(PY) -m freefall_playtest link "$(DIR)"
+playtest-new: $(PY)
+	@test -n "$(GAME)" || (echo "usage: make playtest-new GAME=my-game [IN=/path/to/a/folder/of/games]" && exit 2)
+	@$(PT_ENV) $(PY) -m freefall_playtest new "$(GAME)" $(if $(IN),--in "$(IN)")
 playtest-doctor: $(PY)
-	@test -n "$(PROFILE)" || (echo "usage: make playtest-doctor PROFILE=/path/to/game/playtest/<game>.toml" && exit 2)
-	$(PT_ENV) $(PY) -m freefall_playtest doctor "$(PROFILE)"
+	$(call PT_NEEDS_GAME)
+	$(PT_ENV) $(PY) -m freefall_playtest doctor "$(PT_GAME)" $(if $(REPO),--repo "$(REPO)")
 playtest: $(PY)
-	@test -n "$(PROFILE)" || (echo "usage: make playtest PROFILE=/path/to/game/playtest/<game>.toml [MINUTES=30] [PLANNER=spec]" && exit 2)
-	$(PT_ENV) $(PY) -m freefall_playtest run "$(PROFILE)" --minutes $(MINUTES) $(if $(PLANNER),--planner "$(PLANNER)") $(if $(FRESH),--clear-storage)
+	$(call PT_NEEDS_GAME, [MINUTES=30] [PLANNER=spec])
+	$(PT_RUN)
+# The latest run, a game's latest (GAME=name), or one run folder (RUN=path).
 playtest-report: $(PY)
-	$(PT_ENV) $(PY) -m freefall_playtest report $(RUN)
+	$(PT_ENV) $(PY) -m freefall_playtest report $(or $(RUN),$(GAME))
 playtest-test: $(PY)
 	$(PT_ENV) $(PY) -m pytest playtest/tests -q -p no:cacheprovider
 # Verify one piece of work: the task's goals once, in order; exit 0 on PASS, 1 on FAIL.
 # FRESH=1 (here or on playtest) starts as a first-time visitor: the page's storage, its sign-in too, is cleared.
+# TASK can be left out for a game with one task.
 playtest-verify: $(PY)
-	@test -n "$(PROFILE)" -a -n "$(TASK)" || (echo "usage: make playtest-verify PROFILE=<game>.toml TASK=<task>.toml [MINUTES=20]" && exit 2)
-	$(PT_ENV) $(PY) -m freefall_playtest run "$(PROFILE)" --task "$(TASK)" --minutes $(MINUTES) $(if $(PLANNER),--planner "$(PLANNER)") $(if $(FRESH),--clear-storage)
+	$(call PT_NEEDS_GAME, TASK=name [MINUTES=20])
+	$(PT_RUN) --task "$(TASK)"
 # Browse runs and replays on this Mac (http://127.0.0.1:8097). HOST=0.0.0.0 shows them to the local network.
 HOST ?= 127.0.0.1
 playtest-serve: $(PY)
