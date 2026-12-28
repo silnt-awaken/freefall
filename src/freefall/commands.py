@@ -154,6 +154,9 @@ HEADSET_ACTIONS = (
     "checklist_clear_done",
     "checklist_trash",
     "checklist_restore",
+    # Its buttons Start and Later. Taught only to a client that said `headset_start`.
+    "checklist_start",
+    "checklist_later",
     # The dock, its bar of tools. Taught only to a client that said `headset_dock`.
     "dock_show",
     "dock_hide",

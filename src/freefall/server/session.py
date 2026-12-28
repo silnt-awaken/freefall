@@ -648,6 +648,7 @@ class Session:
         self.open_in = False
         self.headset = False
         self.headset_dock = False  # ... and the dock's (session.create `headset_dock`)
+        self.headset_start = False  # ... and the checklist's Start and Later (session.create `headset_start`)
         # The Drive ask (drive.request): the one open request id, how it was
         # answered (voice or text, when the brain heard it), the request
         # counter, and the running task's deadline (the ask's wait is added).
@@ -866,6 +867,9 @@ class Session:
         # It and its headset take dock_show and dock_hide too (an Elsewhere
         # host since 2026-12-25; an older one refuses the two lines).
         self.headset_dock = self.headset and data.get("headset_dock") is True
+        # And checklist_start and checklist_later (an Elsewhere host since
+        # 2026-12-28; an older one refuses the two lines).
+        self.headset_start = self.headset and data.get("headset_start") is True
         if data.get("app_notes") is False:
             self.app_notes = False
         hand = data.get("hand", False)
@@ -1834,6 +1838,7 @@ class Session:
                 open_in=not self.local and self.open_in,
                 headset=not self.local and self.headset,
                 headset_dock=not self.local and self.headset_dock,
+                headset_start=not self.local and self.headset_start,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
