@@ -22,13 +22,15 @@ from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
-from freefall.server.dispatch import OPEN_FAILED, OPEN_IN_FAILED, OPEN_LINK_FAILED, refusal_feedback
+from freefall.server.dispatch import DRIVE_HINTS, OPEN_FAILED, OPEN_IN_FAILED, OPEN_LINK_FAILED
+from freefall.server.dispatch import one_open_answer, refusal_feedback
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
 
 import base64
 from io import BytesIO
+from types import SimpleNamespace
 
 from PIL import Image
 
@@ -85,6 +87,7 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     assert "press cmd+l did not run (no_target_app)" in feedback and 'open "App name"' in feedback
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatch):
     # #747: the Windows and Linux clients refuse a focus line (or a press on a
     # text field) in Background mode, since focusing would pull the app to the
@@ -123,6 +126,7 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
         (["click 10 10", "press cmd+space"], ["click 10 10"]),
     ],
 )
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, first, sent):
     as_brain_host(monkeypatch, "macos")
     # The verifier sees only the screen. Even a confident guess cannot undo a
@@ -174,7 +178,6 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
     [
         ("drive", "no_target_app"),  # the real pointer and keyboard: fail closed
         ("drive", "background_focus: focusing would steal the foreground"),  # never recovered in Drive
-        ("drive", "open_not_found"),  # an answer to an `open` only, and this line is a press
         ("background", "target_changed"),  # held input was released: not something to retry blindly
         ("background", "something new"),
     ],
@@ -199,12 +202,13 @@ def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
 def test_in_drive_a_name_that_is_no_app_goes_back_to_the_planner(monkeypatch):
     # "Go to YouTube account" became `open "YouTube account"`: the task ended
     # there, and the planner never learned why (the Elsewhere owner, 2026-12-24).
+    # Its host is known by open_in (one_open_answer): one answer for every open that failed.
     as_brain_host(monkeypatch, "windows")
     seen = []
     planner(monkeypatch, [['open "YouTube account"', "press return"], ['open "https://www.youtube.com/account"', 'done "opened"']], seen)
 
     async def run():
-        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+        async with client("drive", platform="windows", drive_consent=True, open_in=True) as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "input.text.append", text="go to YouTube account")
             first = (await until(ws, "computer.commands"))["cmds"][0]
@@ -256,7 +260,7 @@ def test_in_drive_a_failed_address_is_not_answered_with_open_its_address(monkeyp
     planner(monkeypatch, [[line], ['say "It could not be opened."']], seen)
 
     async def run():
-        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+        async with client("drive", platform="windows", drive_consent=True, open_in=True) as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "input.text.append", text="show me the example site")
             await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], "open_not_found")
@@ -269,12 +273,20 @@ def test_in_drive_a_failed_address_is_not_answered_with_open_its_address(monkeyp
 @pytest.mark.parametrize("mode", ["background", "dry-run", "drive"])
 def test_a_named_app_that_did_not_open_reads_the_same_in_every_mode(mode):
     named, plain = parse_line('open "netflix.com" in "Firefox"'), parse_line('open "Netflix"')
-    hint = recoverable("open_not_found", mode, "open")
+    hint = recoverable("open_not_found", mode, one_answer=True)
     assert OPEN_IN_FAILED in refusal_feedback(named, "open_not_found", hint)
     assert hint in refusal_feedback(plain, "open_not_found", hint)
     # Another refusal keeps its own hint.
     other = RECOVERY_HINTS["off_target_app"]
     assert other in refusal_feedback(named, "off_target_app", other)
+
+
+@pytest.mark.parametrize("open_in, one", [(True, True), (False, False), (None, False), ("true", False)])
+def test_only_a_client_that_opens_in_apps_has_one_answer_for_every_failed_open(open_in, one):
+    # Freefall's own apps never send open_in: "not found" from them is a name they looked up.
+    host = SimpleNamespace(**({} if open_in is None else {"open_in": open_in}))
+    assert one_open_answer(parse_line('open "Netflix"'), host) is one
+    assert one_open_answer(parse_line("press cmd+l"), host) is False
 
 
 def test_a_slow_app_is_looked_for_before_anything_else():
@@ -286,7 +298,7 @@ def test_a_slow_app_is_looked_for_before_anything_else():
 def test_background_keeps_its_own_advice_for_a_name_that_is_no_app():
     # There another app's window can do the job without coming to the front.
     for mode in ("background", "dry-run"):
-        assert "do the job in an app that is already open" in recoverable("open_not_found", mode, "open")
+        assert "do the job in an app that is already open" in recoverable("open_not_found", mode, one_answer=True)
 
 
 def test_in_drive_the_names_that_are_no_app_are_capped_too(monkeypatch):
@@ -295,7 +307,7 @@ def test_in_drive_the_names_that_are_no_app_are_capped_too(monkeypatch):
     planner(monkeypatch, [[f'open "Nothing {n}"'] for n in range(5)], seen)
 
     async def run():
-        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+        async with client("drive", platform="windows", drive_consent=True, open_in=True) as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             s.cfg.max_turns = 10
             await send(ws, "input.text.append", text="go to YouTube account")
@@ -320,14 +332,14 @@ def test_recoverable_table_and_prompts():
         assert recoverable("no_target_app", mode) is None
     for error in ("stale_target", "open_failed", "", None, "deny"):
         assert recoverable(error, "background") is None
-        assert recoverable(error, "drive", "open") is None
+        assert recoverable(error, "drive") is None and recoverable(error, "drive", one_answer=True) is None
     # Drive: an `open` that found nothing posted no input. That one, and no other.
-    assert recoverable("open_not_found", "drive", "open") == OPEN_FAILED
+    assert recoverable("open_not_found", "drive", one_answer=True) == OPEN_FAILED
+    assert recoverable("open_not_found", "drive") == DRIVE_HINTS["open_not_found"]
     for error in set(RECOVERY_HINTS) - {"open_not_found"}:
-        assert recoverable(error, "drive", "open") is None
-    for verb in (None, "press", "click"):
-        assert recoverable("open_not_found", "drive", verb) is None
-    assert recoverable("open_not_found", "guide", "open") is None
+        assert recoverable(error, "drive") is None and recoverable(error, "drive", one_answer=True) is None
+    for one_answer in (False, True):
+        assert recoverable("open_not_found", "guide", one_answer) is None
     # The terminal runner has no open command: its prompt is unchanged.
     assert "cmd+space opens Spotlight" in system_prompt(platform="macos")
     app = system_prompt(platform="macos", app_client=True)

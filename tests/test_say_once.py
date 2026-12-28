@@ -186,8 +186,8 @@ def _after_the_first_look(brain, later):
     """`later()` happens a moment after the first check of a done."""
     look, looks = brain._verify_done, []
 
-    async def verify(summary):
-        p = await look(summary)
+    async def verify(summary, *a):
+        p = await look(summary, *a)
         if not looks:
             asyncio.get_running_loop().call_later(0.05, later)
         looks.append(p)

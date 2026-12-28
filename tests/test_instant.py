@@ -9,6 +9,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -327,7 +328,7 @@ class NoNetwork:
 
 
 @asynccontextmanager
-async def client(mode="dry-run", **cfg):
+async def client(mode="dry-run", open_in=None, **cfg):
     # A real provider and decider spec with no key set: instant commands must
     # not need either.
     config = Config(**{"provider": "openai:gpt-6-luna", "decider": "openai:gpt-6-luna", "stt": "fake:search", **cfg})
@@ -341,6 +342,7 @@ async def client(mode="dry-run", **cfg):
                 modes=["dry-run", "background", "drive"],
                 drive_consent=True,
                 **owner_fields(),
+                **({} if open_in is None else {"open_in": open_in}),  # an Elsewhere host sends it
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
             )
             await until(ws, "computer.label.updated", label="Listening")
@@ -717,12 +719,13 @@ def model(monkeypatch, turns, seen):
 @pytest.mark.parametrize("mode", ["drive", "background"])
 def test_a_name_that_is_no_app_goes_to_the_model_once(monkeypatch, mode):
     # "Hey Elsa, open YouTube": no app has that name, but the model knows its address.
+    # An Elsewhere host (open_in): it gives one answer for every open that failed.
     as_brain_host(monkeypatch, "windows")
     net, seen = NoNetwork(monkeypatch), []
     model(monkeypatch, [['open "https://www.youtube.com"', 'done "YouTube is open"']], seen)
 
     async def run():
-        async with client(mode, decider="fake") as (ws, s):
+        async with client(mode, decider="fake", open_in=True) as (ws, s):
             s.follow_hint = ("show me a video", "asked which site")
             await send(ws, "input.text.append", text="open YouTube")
             c = (await until(ws, "computer.commands"))["cmds"][0]
@@ -756,7 +759,7 @@ def test_the_model_never_hands_a_name_back_to_the_instant_commands(monkeypatch):
     model(monkeypatch, [[f'open "YouTube {n}"'] for n in range(9)], seen)
 
     async def run():
-        async with client("drive", decider="fake") as (ws, s):
+        async with client("drive", decider="fake", open_in=True) as (ws, s):
             await send(ws, "input.text.append", text="open YouTube")
             lines = []
             for _ in range(1 + MAX_RECOVERIES + 1):
@@ -778,7 +781,7 @@ def test_every_other_instant_failure_stays_instant(monkeypatch, case):
     model(monkeypatch, [['done "ok"']], seen)
 
     async def run():
-        async with client("drive", decider="fake") as (ws, s):
+        async with client("drive", decider="fake", open_in=True) as (ws, s):
             if case == "blank":  # the client shares no screen with a model
                 s.ring.newest().meta["blank"] = True
             # A failed address has nothing a model could add: it is the address.
@@ -792,3 +795,112 @@ def test_every_other_instant_failure_stays_instant(monkeypatch, case):
 
     asyncio.run(run())
     assert seen == []
+
+
+@pytest.mark.parametrize(
+    "request_text, expected_line, says",
+    [
+        # A public review: "open YouTube" meant the website and got only "no app or folder".
+        # A well-known site's name now opens the site (tests/test_instant_open_completion.py);
+        # in Background any other name keeps the hint and calls no planner.
+        (
+            "open Frobnicator",
+            'open "Frobnicator"',
+            ["no app or folder is named “Frobnicator”", "“open example.com”", "so the model plans it"],
+        ),
+        ("open the browser", 'open "browser"', ["is named “browser”"]),
+        # A long name still ends with the whole hint (the error is cut at 300 characters).
+        ("open " + "A" * 60, 'open "' + "A" * 60 + '"', ["so the model plans it"]),
+        # A link or a folder path that did not open keeps the plain message.
+        ("open example.com", 'open "https://example.com"', ["no app or folder by that name"]),
+        ("open ~/Projects", 'open "~/Projects"', ["no app or folder by that name"]),
+    ],
+)
+def test_open_not_found_says_what_to_say_instead_and_still_calls_no_planner(
+    monkeypatch, request_text, expected_line, says
+):
+    as_brain_host(monkeypatch, "macos")
+    net = NoNetwork(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def run():
+        async with client("background", decider="fake") as (ws, s):
+            await send(ws, "input.text.append", text=request_text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == expected_line
+            await ack(ws, c, ok=False, error="open_not_found")
+            message = (await until(ws, "error", code="instant"))["message"]
+            assert message.startswith(f"“{request_text}” did not run: ")
+            for words in says:
+                assert words in message, message
+            await asyncio.wait_for(s.job, 3)
+
+    asyncio.run(run())
+    assert net.calls == []
+
+
+# ----------------------------------------- "open my <X> folder" (finder-010)
+
+
+@pytest.fixture
+def mac_home(tmp_path):
+    home = tmp_path / "home"
+    for folder in ("Projects", "side projects", "Downloads", "Applications", ".ssh"):
+        (home / folder).mkdir(parents=True)
+    (home / "notes").write_text("a file, not a folder")
+    (tmp_path / "outside").mkdir()
+    (home / "elsewhere").symlink_to(tmp_path / "outside", target_is_directory=True)
+    return home
+
+
+@pytest.mark.parametrize(
+    "said, opens",
+    [
+        ("Open my Projects folder", "~/Projects"),
+        ("open the projects folder.", "~/Projects"),
+        ("please open PROJECTS folder", "~/Projects"),
+        ("open my Side Projects folder", "~/side projects"),
+        # No such folder, a file, or a link out of home: today's reading.
+        ("open my Invoices folder", "Invoices"),
+        ("open my notes folder", "notes"),
+        ("open my elsewhere folder", "elsewhere"),
+        # The client's own folder names keep their meaning.
+        ("open my Downloads folder", "Downloads"),
+        ("open the Applications folder", "Applications"),
+        # No "folder": an app (or whatever the client finds by that name).
+        ("open my Safari", "Safari"),
+        ("open my Projects", "Projects"),
+        # A path is never read as a folder of home by this rule.
+        ("open ../Projects folder", "../Projects"),
+        ("open Projects/.. folder", "Projects/.."),
+        ("open side/projects folder", "side/projects"),
+        ("open my .ssh folder", ".ssh"),
+    ],
+)
+def test_open_folder_phrase_names_a_folder_of_home(mac_home, said, opens):
+    assert instant.match(said, home=mac_home) == instant.Intent("open", text=opens)
+
+
+def test_open_folder_phrase_without_a_home_is_unchanged():
+    assert instant.match("open my Projects folder") == instant.Intent("open", text="Projects")
+
+
+@pytest.mark.parametrize("platform, line", [("macos", 'open "~/Projects"'), ("windows", 'open "Projects"')])
+def test_open_my_projects_folder_runs_without_the_planner(monkeypatch, mac_home, platform, line):
+    as_brain_host(monkeypatch, platform)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: mac_home))
+    net = NoNetwork(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def run():
+        async with client("background", decider="fake") as (ws, s):
+            await send(ws, "input.text.append", text="Open my Projects folder")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == line
+            await ack(ws, c)
+            await until(ws, "computer.label.updated", label="Listening")
+            await asyncio.wait_for(s.job, 3)
+            assert not s.stopped
+
+    asyncio.run(run())
+    assert net.calls == []
