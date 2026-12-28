@@ -226,6 +226,9 @@ HEADSET_SECTION = (
     'headset "checklist_check" "2", headset "checklist_change" "milk -> oat milk". One line for each thing: three things '
     "to add are three headset lines. Leave it out for show, clear_done, trash and restore. You never see the list, so "
     "never say what is on it: write no say line, only done, and the headset answers.\n"
+    "- Only a headset line does any of this. Saying that you will, or writing done, without that line changes nothing: "
+    "a request to add, check off, show, bring or change something in their room is never small talk, so write its "
+    "headset line first, every time it is asked.\n"
     "- These never touch this computer: never lock its screen (never win+l, ctrl+cmd+q or a lock menu), never move "
     "or close its windows for them, never type or click for them.\n"
 )
@@ -451,7 +454,7 @@ hand "Computer name" "the request"
 - When the other computer is not connected, or its voice is off, say so instead and end with done.
 """
 
-PERSONA_ANSWER = """- When the user only asks you something or chats (who you are, what you can do, a joke, something you know or can see on the screen) and nothing has to be done on the computer, answer with one say "..." line and then done "answered". Do not touch the computer for that.
+PERSONA_ANSWER = """- When the user only asks you something or chats (who you are, what you can do, a joke, something you know or can see on the screen) and nothing is to be done, on the computer or anywhere else, answer with one say "..." line and then done "answered". Do not touch the computer for that.
 """
 
 

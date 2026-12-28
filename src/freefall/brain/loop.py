@@ -477,6 +477,30 @@ QUESTION_TASK = re.compile(
     r"(?:what|what's|whats|which|who|whose|where|why|how|when|is|are|does|do|did|explain|describe|tell me|identify)\b",
     re.IGNORECASE,
 )
+# A request for something only the headset has (its checklist, Travel Mode, its
+# dock): it takes a `headset` line, and a say line does not do it. English, as
+# the headset's own words are; a request in other words is left to the planner.
+HEADSET_THING = re.compile(
+    r"\b(?:check[- ]?lists?|to[- ]?do[- ]?lists?|to-dos?|travel mode|notepad|(?:my|the) (?:dock|list))\b",
+    re.IGNORECASE,
+)
+HEADSET_DEED = re.compile(
+    r"\b(?:add|put|write|jot|note|stick|include|check|tick|cross|mark|uncheck|remove|take|delete|clear|change|"
+    r"rename|update|show|open|bring|pull|get|hide|close|throw|restore|turn|switch|enable|disable|start|stop)\b",
+    re.IGNORECASE,
+)
+# What comes before the request itself: her name, a greeting, a "please".
+REQUEST_LEAD = re.compile(r"^\W*(?:(?:hey|hi|ok|okay|so|um|uh|and|please|elsa)\b\W*)+", re.IGNORECASE)
+
+
+def headset_task(task: str) -> bool:
+    """The task asks for something to be done with what only the headset has
+    ("add milk to my checklist"), and is no question about it ("what is the
+    checklist for?")."""
+    asked = REQUEST_LEAD.sub("", task)
+    return bool(HEADSET_THING.search(asked) and HEADSET_DEED.search(asked)) and not QUESTION_TASK.search(asked)
+
+
 RETURN_KEYS = frozenset({"return", "enter"})
 
 
@@ -814,6 +838,9 @@ class Brain:
         self._answered = False  # an answer line ran since the last refused draw-only done
         self._draw_refused = False  # a done after only drawings was refused in this run
         self._ran_action = False  # an action (click, type, press, ...) ran in this run
+        self._headset_owed = False  # the user asked for a headset action (headset_task) and no headset line ran yet
+        self._headset_refused = False  # a done without that line was refused in this run
+        self._headset_ran = False  # a headset line ran in this run
         self._drew = False  # a drawing (box, circle, ...) ran in this run
 
     # ------------------------------------------------------------------ utils
@@ -885,6 +912,8 @@ class Brain:
         heard = " It was acknowledged aloud already: do not say so again." if acknowledged else ""
         self.follows.append(words)
         self.transcript.append(words)
+        if self.cfg.headset and headset_task(words):
+            self._headset_owed, self._headset_refused = True, False
         # Verbatim, for the gate and the check of done as well as the planner.
         self.task = f'{self.task}\nThen the user said, while you worked: "{words}"'
         self._follow_pending = True
@@ -1928,6 +1957,8 @@ class Brain:
                 self._ran_action = True
             elif cmd.verb in draw.ALL_DRAW_VERBS:
                 self._drew = True
+            elif cmd.verb == "headset":
+                self._headset_owed, self._headset_ran = False, True
             self._note_typed(cmd, focused, sends is not None)
             if sends is not None:
                 self._sent.append((self._turn_no, sends))
@@ -2730,6 +2761,22 @@ class Brain:
             return False
         return not (self._spoke and QUESTION_TASK.search(task))
 
+    def _headset_left_out(self) -> bool:
+        """Done, but the user asked for something only the headset does and no
+        headset line ran (28 Dec, twice in a row: "add ... to my checklist",
+        then say "Sure thing ..." and done; nothing was added, and it counted
+        as a question answered aloud). Not when the run worked on the computer
+        instead (a list in an app), nor when the planner asked something back."""
+        if self.cfg.guide or self.cfg.dry_run or not self._headset_owed or self._run_verbs & MUTATING:
+            return False
+        return not (self.said and self.said[-1].rstrip().endswith("?"))
+
+    def _headset_only(self) -> bool:
+        """The run did its work in the headset and never touched the computer:
+        no screenshot can show that, so step_done is not asked. Its "not done"
+        would have the same line run again, a second "milk" on the checklist."""
+        return self._headset_ran and not self._run_verbs & MUTATING
+
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
@@ -3203,6 +3250,7 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._headset_owed = self.cfg.headset and headset_task(task)
         self._run_start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -3401,11 +3449,33 @@ class Brain:
                 result.status, result.summary = "unverified", summary
                 result.error = "model said done but only drew on the screen; the task asks for an action"
                 break
+            if self._done_summary is not None and self._headset_left_out():
+                summary = self._done_summary
+                self.print("done refused: no headset line ran, the task asks the headset for something")
+                self._log("done_check", ok=False, reason="no headset line ran", again=self._headset_refused)
+                if not self._headset_refused and turn < self._turns_max:
+                    self._headset_refused = True
+                    self.feedback.append(
+                        "You wrote done, but no headset line ran, so nothing happened: the user asked their headset for "
+                        "something, and saying it does not do it. Write that headset line now (for example headset "
+                        '"checklist_add" "<the thing, in their words>"), one for each thing they asked for, then done. '
+                        "No say line."
+                    )
+                    self._done_summary = None
+                    continue
+                # Twice without it: never reported as done.
+                result.status, result.summary = "unverified", summary
+                result.error = "model said done but wrote no headset line; the task asks the headset for something"
+                break
             if self._done_summary is not None and self._answered_aloud():
                 # The answer was given aloud and nothing was done on the
                 # computer. It is the outcome, like a question's ("asked").
                 result.status, result.summary = "done", self.said[-1]
                 self._log("answered", turn=turn)
+                break
+            if self._done_summary is not None and self._headset_only():
+                result.status, result.summary = "done", self._done_summary
+                self._log("headset_done", turn=turn)
                 break
             if self._done_summary is not None and self._repeats_typing():
                 # The same text typed again, then done: the screen changed
