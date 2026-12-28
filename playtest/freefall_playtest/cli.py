@@ -136,11 +136,12 @@ async def _doctor(args: argparse.Namespace) -> int:
         line(False, f"simulator: {e}")
     try:
         from freefall.providers import get_provider
+        from freefall.redact import error_text
 
         get_provider(args.planner or prof.planner)
         line(True, f"planner {args.planner or prof.planner} can be created")
     except Exception as e:
-        line(False, f"planner: {e}")
+        line(False, f"planner: {error_text(e)}")
     return 0 if ok else 1
 
 

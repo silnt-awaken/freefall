@@ -26,9 +26,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from freefall.commands import Command, Rejected, parse_line
+from freefall.commands import THINK_CLOSE, THINK_OPEN, Command, LineParser, Parsed, Rejected
 from freefall.providers import get_provider
-from freefall.providers.base import ProviderError
+from freefall.providers.base import ProviderError, blip_delay
+from freefall.redact import error_text
 from freefall.types import Frame, Message
 
 from . import fields
@@ -40,18 +41,36 @@ from .marks import Marks
 from .profile import Goal, Profile, Task, load_env_keys
 from .recorder import Recorder
 
-# A planner error that waiting a few seconds will not fix: out of quota, no credit, the key or the
-# sign-in refused. The run ends at once with verdict "error" (the game was never tested), instead
-# of reloading a game that is not at fault until the time runs out.
+# A planner error that waiting a few seconds will not fix: the key or the sign-in refused, no credit,
+# no such model, out of quota. The run ends at once with verdict "error" (the game was never tested),
+# instead of reloading a game that is not at fault until the time runs out. The status says so when
+# the reply had one; the words are for what comes without one (a plan's usage limit) or as a 429 or
+# 400 that waiting does not cure (OpenAI's insufficient_quota, Anthropic's credit balance).
+PLANNER_REFUSED = frozenset({401, 402, 403, 404})
 PLANNER_FATAL = re.compile(
     r"usage limit|quota|insufficient[_ ]?(credit|funds|balance)|credit balance|billing|"
-    r"unauthori[sz]ed|invalid[_ ]api[_ ]key|authentication|not (logged|signed) in|log ?in again|\b40[13]\b",
+    r"unauthori[sz]ed|invalid[_ ]api[_ ]key|authentication|not (logged|signed) in|log ?in again|"
+    r"\bHTTP 40[1-4]\b|^no [\w ]*key\b",
     re.I,
 )
+PLANNER_MAX_WAIT_S = 60.0
 
 
 def planner_fatal(e: BaseException) -> bool:
-    return isinstance(e, ProviderError) and bool(PLANNER_FATAL.search(str(e)))
+    return isinstance(e, ProviderError) and (e.status in PLANNER_REFUSED or bool(PLANNER_FATAL.search(str(e))))
+
+
+def planner_failed(e: BaseException) -> bool:
+    """The planner or the connection to it failed, not the game or the harness."""
+    return isinstance(e, ProviderError) or blip_delay(e) is not None
+
+
+def planner_wait(e: BaseException, in_a_row: int) -> float:
+    """Seconds before the next turn after a planner error: a first blip is tried again soon, as the
+    brain does; then longer each time, and never sooner than the server asked (Retry-After)."""
+    blip = blip_delay(e) if in_a_row == 1 else None
+    wait = blip if blip is not None else 5.0 * in_a_row
+    return min(PLANNER_MAX_WAIT_S, max(wait, getattr(e, "retry_after", None) or 0.0))
 
 
 log = logging.getLogger("playtest.run")
@@ -74,7 +93,7 @@ def upload_if_configured(profile: Profile, run_dir: Path) -> str | None:
         log.info("replay online: %s", url)
         return url
     except Exception as e:
-        log.warning("upload failed, the run stays on this Mac (%s): %s", type(e).__name__, str(e)[:300])
+        log.warning("upload failed, the run stays on this Mac: %s", error_text(e))
         return None
 
 
@@ -147,53 +166,65 @@ def _jpeg(img, long_edge: int = FRAME_LONG_EDGE) -> tuple[bytes, int, int]:
     return buf.getvalue(), im.width, im.height
 
 
-_CLEAR = re.compile(r"^\s*clear\s*$", re.I)
-_LONGPRESS = re.compile(r"^\s*longpress\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(\d+)\s*$", re.I)
-_DRAG_MS = re.compile(
-    r"^\s*drag\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(\d+)\s*$", re.I
+_NUM = r"-?\d+(?:\.\d+)?"
+_LONGPRESS = re.compile(rf"^[\s`*-]*longpress\s+({_NUM})\s+({_NUM})\s+(\d+)[\s`]*$", re.I)
+_DRAG_MS = re.compile(rf"^drag(?:\s+{_NUM}){{4}}\s+(\d+)$", re.I)
+MAX_HOLD_MS = 10_000
+PHONE_VERBS = frozenset(
+    {"click", "double", "longpress", "drag", "type", "clear", "press", "wait", "note", "done", "say"}
 )
 
 
+class PhoneLines(LineParser):
+    """Freefall's own line parser, so thinking blocks, code fences and list marks are read just as the
+    brain reads them, with the two lines a finger has and a mouse does not: `longpress X Y MS`, and a
+    `drag` that says how long it takes (Freefall reads the four points and leaves the time out)."""
+
+    def _line(self, line: str) -> list[Parsed]:
+        before = len(self.prose)
+        got = super()._line(line)
+        if got:
+            c = got[0]
+            if isinstance(c, Command) and c.verb == "drag" and (m := _DRAG_MS.match(c.raw.strip())):
+                c.args["ms"] = min(int(m[1]), MAX_HOLD_MS)
+            return got
+        if len(self.prose) == before or not (m := _LONGPRESS.match(self.prose[-1])):
+            return got
+        raw = self.prose.pop().strip("`*- ")
+        x, y, index = float(m[1]), float(m[2]), self.count
+        self.count += 1
+        if not (0 <= x < (self.width or 0) and 0 <= y < (self.height or 0)):
+            return [Rejected(raw=raw, reason=f"point {m[1]},{m[2]} outside screenshot", index=index)]
+        return [Command("longpress", {"x": x, "y": y, "ms": min(int(m[3]), MAX_HOLD_MS)}, raw, index)]
+
+
+_THINKING = re.compile(rf"{re.escape(THINK_OPEN)}.*?(?:{re.escape(THINK_CLOSE)}|\Z)", re.S)
+
+
 def extract_reason(text: str) -> str:
-    for line in text.splitlines():
+    """The bot's `# why:` line, shown to the people watching; its thinking is not part of the reply."""
+    for line in _THINKING.sub("", text).splitlines():
         m = re.match(r"^\s*#?\s*why\s*:\s*(.+)$", line, re.I)
         if m:
             return m.group(1).strip()[:200]
     return ""
 
 
-def parse_reply(text: str, w: int, h: int) -> tuple[list[Command], list[str]]:
+def parse_reply(text: str, w: int, h: int, cut: bool = False) -> tuple[list[Command], list[str]]:
+    """The commands of one reply (at most 6) and the lines refused, with why. `cut`: the reply stopped
+    at the token limit, so an unfinished last line is not run: `click 640 300` cut to `click 640 3` is
+    a valid tap the model never meant."""
     cmds: list[Command] = []
     rejected: list[str] = []
-    for i, line in enumerate(text.splitlines()):
-        s = line.strip().strip("`").strip()
-        if not s:
-            continue
-        if _CLEAR.match(s):
-            cmds.append(Command("clear", {}, s, i))
-            continue
-        m = _LONGPRESS.match(s)
-        if m:
-            x, y, ms = float(m[1]), float(m[2]), int(m[3])
-            if 0 <= x < w and 0 <= y < h:
-                cmds.append(Command("longpress", {"x": x, "y": y, "ms": min(ms, 10_000)}, s, i))
-            else:
-                rejected.append(f"{s} (outside the screenshot)")
-            continue
-        m = _DRAG_MS.match(s)
-        if m:
-            x1, y1, x2, y2, ms = float(m[1]), float(m[2]), float(m[3]), float(m[4]), int(m[5])
-            if all(0 <= v < w for v in (x1, x2)) and all(0 <= v < h for v in (y1, y2)):
-                cmds.append(Command("drag", {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "ms": min(ms, 10_000)}, s, i))
-            else:
-                rejected.append(f"{s} (outside the screenshot)")
-            continue
-        p = parse_line(s, width=w, height=h, index=i)
-        if p is None:
-            continue
+    parser = PhoneLines(width=w, height=h)
+    parsed = parser.feed(text)
+    if cut and parser.buffer.strip():
+        rejected.append(f"{parser.buffer.strip()[:80]} (the reply was cut off here: keep replies shorter)")
+        parser.buffer = ""
+    for p in parsed + parser.flush():
         if isinstance(p, Rejected):
             rejected.append(f"{p.raw} ({p.reason})")
-        elif p.verb in {"click", "double", "drag", "type", "press", "wait", "note", "done", "say"}:
+        elif p.verb in PHONE_VERBS:
             cmds.append(p)
         else:
             rejected.append(f"{p.raw} (not available on a phone)")
@@ -331,7 +362,7 @@ class Run:
         try:
             self.judge = Judge(self.decider_spec)
         except Exception as e:
-            log.warning("judge %s unavailable, playing without it: %s", self.decider_spec, e)
+            log.warning("judge %s unavailable, playing without it: %s", self.decider_spec, error_text(e))
             self.judge = Judge("")
         what = f"task {self.task.name}" if self.task else "soak"
         log.info(
@@ -773,7 +804,10 @@ class Run:
                     self._prompt(turn, state, w, hgt, time.monotonic() - start), frame
                 )
                 rec.plan_first_s, rec.plan_total_s = round(first, 2), round(total, 2)
-                cmds, rejected = parse_reply(reply, w, hgt)
+                cut = bool(getattr(getattr(self.provider, "timing", None), "truncated", False))
+                if cut:
+                    log.warning("turn %d: the reply was cut off at %d tokens", turn, self.p.max_tokens)
+                cmds, rejected = parse_reply(reply, w, hgt, cut=cut)
                 reason = extract_reason(reply)
                 rec.reason = reason
                 rec.commands = [self.mask(c.raw) for c in cmds]
@@ -812,21 +846,28 @@ class Run:
                 consecutive_errors = 0
             except Exception as e:  # keep playing: one bad turn must not end an unattended run
                 consecutive_errors += 1
-                rec.error = f"{type(e).__name__}: {e}"
+                said = error_text(e)  # a failed call's text can hold a key or a signed address
+                rec.error = f"{type(e).__name__}: {said}"
                 if planner_fatal(e):
-                    log.error("turn %d: the planner cannot play: %s", turn, e)
+                    log.error("turn %d: the planner cannot play: %s", turn, said)
                     self.finding(
-                        "planner_unavailable", "warning", f"The planner ({self.planner_spec}) cannot play: {e}", turn
+                        "planner_unavailable", "warning", f"The planner ({self.planner_spec}) cannot play: {said}", turn
                     )
-                    self._finish("error", f"the planner cannot play, so the game was not tested: {str(e)[:240]}")
+                    self._finish("error", f"the planner cannot play, so the game was not tested: {said[:240]}")
                     break
-                log.exception("turn %d failed", turn)
-                if isinstance(e, ProviderError):
+                if planner_failed(e):
                     # The planner is struggling, not the game: wait longer each time, never reload the page.
-                    wait = min(60, 5 * consecutive_errors)
-                    log.warning("planner error %d in a row; waiting %ds before the next turn", consecutive_errors, wait)
+                    wait = planner_wait(e, consecutive_errors)
+                    log.warning(
+                        "turn %d: planner error %d in a row (%s); waiting %.0fs before the next turn",
+                        turn,
+                        consecutive_errors,
+                        said,
+                        wait,
+                    )
                     await asyncio.sleep(wait)
                     continue
+                log.exception("turn %d failed", turn)
                 if consecutive_errors >= 5:
                     self.finding("harness_error", "warning", f"5 turns failed in a row, last: {rec.error}", turn)
                     try:

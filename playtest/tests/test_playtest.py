@@ -9,7 +9,7 @@ import pytest
 
 from freefall_playtest import profile as profile_mod
 from freefall_playtest.device import SimDevice
-from freefall_playtest.runner import parse_reply
+from freefall_playtest.runner import extract_reason, parse_reply
 
 
 def _dev(rotation: int) -> SimDevice:
@@ -50,6 +50,35 @@ def test_parse_reply_keeps_phone_commands_and_refuses_the_rest():
     assert any("outside" in r for r in rejected)  # 9999
 
 
+def test_thinking_fences_and_list_marks_are_read_as_freefall_reads_them():
+    reply = (
+        "<think>\nwhy: secret plan\nclick 1 1\n</think>\n# why: open the shop\n"
+        "```text\nclick 10 20\nlongpress 5 5 99999\n```\n- drag 1 2 3 4 700\n`longpress 6 7 300`"
+    )
+    cmds, rejected = parse_reply(reply, 800, 368)
+    assert [c.verb for c in cmds] == ["click", "longpress", "drag", "longpress"] and not rejected
+    assert cmds[0].args["x"] == 10  # the tap inside the thinking did not run
+    assert (cmds[1].args["ms"], cmds[2].args["ms"], cmds[3].args) == (10_000, 700, {"x": 6.0, "y": 7.0, "ms": 300})
+    assert extract_reason(reply) == "open the shop"
+    # A reply that ends inside its thinking runs nothing, and the bot is told why.
+    cmds, rejected = parse_reply("<think>\nclick 1 1", 800, 368)
+    assert not cmds and any("<think>" in r for r in rejected)
+
+
+@pytest.mark.parametrize("line", ["longpress 900 10 500", "longpress -1 10 500", "drag 1 2 900 4 700"])
+def test_a_hold_or_drag_off_the_screen_is_refused(line):
+    cmds, rejected = parse_reply(line, 800, 368)
+    assert not cmds and "outside" in rejected[0]
+
+
+def test_a_line_cut_off_at_the_token_limit_does_not_run():
+    cmds, rejected = parse_reply("click 640 300\nclick 640 3", 800, 368, cut=True)
+    assert [c.args["y"] for c in cmds] == [300] and "cut off" in rejected[0]
+    # A finished last line is kept, and so is an unfinished one when nothing was cut.
+    assert len(parse_reply("click 640 300\n", 800, 368, cut=True)[0]) == 1
+    assert len(parse_reply("click 640 300\nclick 640 3", 800, 368)[0]) == 2
+
+
 def test_at_most_six_commands_a_turn():
     cmds, _ = parse_reply("\n".join(f"click {i} {i}" for i in range(10)), 800, 368)
     assert len(cmds) == 6
@@ -58,7 +87,7 @@ def test_at_most_six_commands_a_turn():
 def test_profile_refuses_real_accounts_and_remote_emulators(tmp_path: Path):
     base = 'name="t"\n[game]\nurl="http://localhost:1/"\n[[goals]]\ntext="x"\n'
     p = tmp_path / "a.toml"
-    p.write_text(base + "[account]\nemail='me@real.com'\n")
+    p.write_text(base + "[account]\nemail='me@example.com'\n")
     with pytest.raises(profile_mod.ProfileError):
         profile_mod.load(p)
     p.write_text(
@@ -130,6 +159,49 @@ def test_planner_fatal_only_for_errors_waiting_will_not_fix():
     assert not planner_fatal(ProviderError("HTTP 529: overloaded"))
     assert not planner_fatal(ProviderError("connection reset by peer"))
     assert not planner_fatal(TimeoutError("usage limit"))  # only the planner's own errors count
+    # The reply's status says it without any words.
+    for status in (401, 402, 403, 404):
+        assert planner_fatal(ProviderError("api.example refused the request", status=status))
+    for status in (408, 429, 500, 503, 529):
+        assert not planner_fatal(ProviderError("api.example is busy", status=status))
+    assert planner_fatal(ProviderError("no Anthropic API key (set ANTHROPIC_API_KEY)"))
+
+
+def test_a_struggling_planner_is_waited_for_and_never_blamed_on_the_game():
+    import httpx
+    from freefall.providers.base import ProviderError
+    from freefall_playtest.runner import planner_failed, planner_wait
+
+    busy = ProviderError("busy", status=503)
+    assert planner_wait(busy, 1) == 1.0  # a blip: once more at once
+    assert [planner_wait(busy, n) for n in (2, 3, 50)] == [10, 15, 60]
+    assert planner_wait(ProviderError("slow down", status=429, retry_after=30), 1) == 30  # never sooner than asked
+    assert planner_wait(ProviderError("slow down", status=429, retry_after=9999), 1) == 60
+    assert planner_wait(ProviderError("odd reply"), 1) == 5
+    # A lost connection is the planner's, a broken harness is not.
+    assert planner_failed(httpx.ConnectError("refused")) and planner_failed(busy)
+    assert not planner_failed(RuntimeError("no screenshot"))
+
+
+@pytest.mark.parametrize("status, refused", [(401, True), (402, True), (500, False), (None, False)])
+def test_a_judge_that_refuses_or_hangs_never_stops_play_and_says_why(monkeypatch, status, refused):
+    import asyncio
+
+    from freefall.decide.base import MalformedDecision
+    from freefall_playtest import judge as J
+
+    class Backend:
+        async def decide(self, *a, **kw):
+            if status is None:
+                await asyncio.sleep(5)
+            raise MalformedDecision(f"Jev answered HTTP {status}", status=status)
+
+    monkeypatch.setattr(J, "get_decider", lambda spec: Backend())
+    monkeypatch.setattr(J, "DECIDE_TIMEOUT_S", 0.05)
+    j = J.Judge("jev")
+    assert asyncio.run(j.goal_done("buy", "bought", None, None)) is None
+    assert j.on and j.stats()["failures"] == 1  # still on: a claim it cannot check is never taken as true
+    assert (j.stats()["refused"] == f"MalformedDecision: Jev answered HTTP {status}") is refused
 
 
 def test_claude_planner_sends_effort_only_when_set():
@@ -160,7 +232,7 @@ def test_env_keys_come_from_several_files_and_never_override(tmp_path, monkeypat
 def test_clear_is_a_bot_command():
     from freefall_playtest.runner import parse_reply
 
-    cmds, rejected = parse_reply('# why: fix the email\nclick 10 10\nclear\ntype "a@b.test"', 100, 100)
+    cmds, rejected = parse_reply('# why: fix the email\nclick 10 10\nclear\ntype "a@example.com"', 100, 100)
     assert [c.verb for c in cmds] == ["click", "clear", "type"] and not rejected
 
 
@@ -235,7 +307,7 @@ def test_type_waits_until_every_key_has_landed(monkeypatch):
 
     fields = _fast(monkeypatch)
     page = _Page(rate=3)
-    email = "playtest-9f8617@example.test"
+    email = "playtest-9f8617@example.com"
     note = asyncio.run(fields.type_text(page.evaluate, page, email))
     assert page.value == email and not page.queue  # nothing left in flight for the next tap to take
     assert "exactly what you typed" in note

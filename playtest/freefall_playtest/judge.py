@@ -15,13 +15,16 @@ when it fails, the run goes on without it and says so: a judge that cannot answe
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import statistics
 import time
 from dataclasses import dataclass, field
 
+from freefall.brain.loop import DECIDE_TIMEOUT_S
 from freefall.decide import get_decider
 from freefall.decide.base import Question
+from freefall.redact import safe_error
 from freefall.types import Frame
 
 log = logging.getLogger("playtest.judge")
@@ -66,6 +69,7 @@ class Judge:
     spec: str
     calls: int = 0
     failures: int = 0
+    refused: str = ""  # why the backend will not answer at all (a refused key, no credit), once it said so
     latencies: list[float] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -85,10 +89,16 @@ class Judge:
         t = time.monotonic()
         self.calls += 1
         try:
-            answers = await self._d.decide(questions, text=text[:4000], images=[frame], state=state or {})
+            async with asyncio.timeout(DECIDE_TIMEOUT_S):  # the brain's own limit: a slow judge never stalls play
+                answers = await self._d.decide(questions, text=text[:4000], images=[frame], state=state or {})
         except Exception as e:  # never let the judge stop the run
             self.failures += 1
-            log.warning("judge failed (%s): %s", type(e).__name__, str(e)[:200])
+            why = safe_error(e, 200) if str(e) else f"no answer within {DECIDE_TIMEOUT_S:.0f} s"
+            if getattr(e, "status", None) in (401, 402, 403) and not self.refused:
+                self.refused = why
+                log.error("the judge will not answer in this run (its key or credit): %s", why)
+            else:
+                log.warning("judge failed: %s", why)
             return {}
         ms = (time.monotonic() - t) * 1000
         self.latencies.append(ms)
@@ -117,5 +127,6 @@ class Judge:
             "decider": self.spec or None,
             "calls": self.calls,
             "failures": self.failures,
+            "refused": self.refused or None,
             "median_ms": round(statistics.median(self.latencies)) if self.latencies else None,
         }
