@@ -29,3 +29,6 @@ env_keys = ["TYPESAFE_API_KEY", "ANTHROPIC_API_KEY"]
 
 [oracles]
 stuck_turns = 6
+# What the simulator does to every page, a bare one with a single <audio> too (checked 2026-12-29: its audio device
+# will not start). Reported as "info", never as the game's bug. Sound has to be tried on a real phone.
+simulator_faults = ["Failed to start the audio device"]

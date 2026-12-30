@@ -10,7 +10,8 @@ A game whose code is somewhere else on this machine says where (`[game] repo = "
 of the file it is written in.
 
 A *task* (`load_task`) is a smaller TOML for verifying one piece of work: its goals replace the
-profile's, they run once in order, and the run ends with a pass or fail verdict.
+profile's, they run once in order, and the run ends with a pass or fail verdict. A task can name the
+saved game it starts from (`save = "level-3"`): the profile's `account.save_cmd` puts it in place.
 """
 
 from __future__ import annotations
@@ -65,6 +66,7 @@ class Task:
     text: str
     goals: list[Goal]
     notes: str = ""
+    save: str = ""  # the saved game it starts from: a name the profile's account.save_cmd knows
 
 
 @dataclass
@@ -101,10 +103,12 @@ class Profile:
     state_probe: str
     account_emulator_url: str
     account_project: str
+    save_cmd: list[str]  # puts a task's `save` in place for the test account; {save}, {uid}, {repo}
     # oracles
     log_rules: list[LogRule]
     stuck_turns: int
     console_ignore: list[re.Pattern]
+    simulator_faults: list[re.Pattern]  # console lines the simulator causes, not the game: findings of "info"
     services: list[Service] = field(default_factory=list)
     storage: dict = field(default_factory=dict)  # [storage]: region, bucket, env_file, keep_local_video
     title: str = ""
@@ -151,6 +155,15 @@ def _emulator_url(spec: dict) -> str:
     return url
 
 
+def _save_cmd(spec: dict, code: Path | None) -> list[str]:
+    cmd = spec.get("save_cmd", [])
+    if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
+        raise ProfileError("account.save_cmd must be a list of strings")
+    if cmd and not spec.get("emulator_url"):
+        raise ProfileError("account.save_cmd needs account.emulator_url: the account's id comes from there")
+    return [_in_repo(c, code, "account.save_cmd") for c in cmd]
+
+
 def _goals(items: list, where: str) -> list[Goal]:
     out = []
     for i, g in enumerate(items):
@@ -184,7 +197,12 @@ def load_task(path: str | Path) -> Task:
     if not goals:
         raise ProfileError(f"{p}: a task needs at least one [[goals]] entry")
     return Task(
-        name=d.get("name") or p.stem, path=p, text=d.get("text", ""), goals=goals, notes=d.get("notes", "").strip()
+        name=d.get("name") or p.stem,
+        path=p,
+        text=d.get("text", ""),
+        goals=goals,
+        notes=d.get("notes", "").strip(),
+        save=str(d.get("save", "")).strip(),
     )
 
 
@@ -360,9 +378,11 @@ def load(path: str | Path, *, repo: str | Path | None = None, look: bool = False
         state_probe=game.get("state_probe", "").strip(),
         account_emulator_url=_emulator_url(d.get("account", {})),
         account_project=str(d.get("account", {}).get("project", "")),
+        save_cmd=_save_cmd(d.get("account", {}), code),
         log_rules=rules,
         stuck_turns=int(oracle.get("stuck_turns", 6)),
         console_ignore=[re.compile(x) for x in oracle.get("console_ignore", [])],
+        simulator_faults=[re.compile(x) for x in oracle.get("simulator_faults", [])],
         services=services,
         storage=dict(d.get("storage", {})),
         title=str(game.get("title", "")) or name,

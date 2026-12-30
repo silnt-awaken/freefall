@@ -38,6 +38,27 @@ class ConsoleMessage:
     at: float
 
 
+def console_text(msg: dict) -> str:
+    """Everything a console call was given. WebKit's `text` is its first argument alone, so
+    `console.warn('music failed to load', src, code)` lost the file and the code."""
+
+    def one(p: dict) -> str:
+        if p.get("subtype") == "null":
+            return "null"
+        if "value" in p:
+            v = p["value"]
+            return v if isinstance(v, str) else json.dumps(v)
+        props = (p.get("preview") or {}).get("properties") or []
+        said = p.get("description") or p.get("type") or "?"
+        if p.get("subtype") == "error" or not props:
+            return str(said)
+        return "{" + ", ".join(f"{q.get('name')}: {q.get('value', q.get('type', '?'))}" for q in props) + "}"
+
+    params = msg.get("parameters") or []
+    text = str(msg.get("text", ""))
+    return " ".join(one(p) for p in params) if len(params) > 1 else text
+
+
 class InspectorError(RuntimeError):
     pass
 
@@ -166,7 +187,7 @@ class Inspector:
             self.console.append(
                 ConsoleMessage(
                     level=msg.get("level", "log"),
-                    text=str(msg.get("text", ""))[:2000],
+                    text=console_text(msg)[:2000],
                     url=msg.get("url", ""),
                     line=int(msg.get("line", 0) or 0),
                     at=time.time(),

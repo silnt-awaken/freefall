@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import statistics
+import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -38,7 +39,7 @@ from .device import DeviceError, SimDevice
 from .inspector import Inspector, InspectorError
 from .judge import Judge, Verdicts
 from .marks import Marks
-from .profile import Goal, Profile, Task, load_env_keys
+from .profile import Goal, Profile, ProfileError, Task, load_env_keys
 from .recorder import Recorder
 
 # A planner error that waiting a few seconds will not fix: the key or the sign-in refused, no credit,
@@ -327,22 +328,28 @@ class Run:
 
     async def setup(self) -> None:
         p = self.p
-        self.running = svc_mod.start(p.services, self.dir)
-        self._ensure_account()
         udid = self.udid or SimDevice.find_or_create(p.simulator, p.device_type, p.runtime)
         from .cli import idb_path
 
         self.device = SimDevice(udid, idb=idb_path(), scale=p.scale, rotation=p.rotation)
         self.device.boot()
-        self.device.fresh_safari()  # the game in one tab: an old tab is a second connection for the account
+        # The game in one tab: an old tab is a second connection for the account. Closed before the servers
+        # start, or it signs in at once and the server has the account's old saved game in hand.
+        self.device.fresh_safari()
+        self.running = svc_mod.start(p.services, self.dir)
+        uid = self._ensure_account()
+        if self.task and self.task.save:
+            await asyncio.to_thread(self._place_save, self.task.save, uid)
         self.device.open_url(p.url)
         await asyncio.sleep(4)
         self.inspector = Inspector(udid, page_match=p.page_match)
         self.inspector.start_proxy()
         await self.inspector.connect(timeout=60)
         await self._ensure_orientation()
-        if self.clear_storage:
-            await self._clear_site_storage()
+        # A saved game is for one account: the page can still be signed in as another game's (they share an address).
+        save = self.task.save if self.task else ""
+        if (self.clear_storage or save) and not await self._clear_site_storage() and save:
+            raise DeviceError(f"the page could not be signed out, so it may not play save {save!r}")
         self.marks = Marks(self.inspector, enabled=self.want_marks)
         if self.want_video:
             self.rec = Recorder(udid, self.dir, p.rotation)
@@ -375,8 +382,29 @@ class Run:
             self.dir,
         )
 
-    def _ensure_account(self) -> None:
+    def _place_save(self, save: str, uid: str) -> None:
+        """Give the test account the saved game its task starts from. Any failure ends the run before play:
+        a task played from the wrong place says nothing about the game."""
+        if not self.p.save_cmd:
+            raise ProfileError(f"task {self.task.name} starts from save {save!r}, but the profile has no account.save_cmd")
+        if not uid:
+            raise ProfileError(f"save {save!r} cannot be placed: the test account is not on the auth emulator")
+        reused = [r.svc.name for r in self.running if r.proc is None]
+        if reused:
+            log.warning("%s was already running: it may still hold the account's old saved game", ", ".join(reused))
+        cmd = [c.replace("{save}", save).replace("{uid}", uid) for c in self.p.save_cmd]
+        try:
+            r = subprocess.run(cmd, cwd=self.p.repo or self.p.root, capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise ProfileError(f"save {save!r} not placed: {e}") from e
+        said = (r.stdout + r.stderr).strip()
+        if r.returncode:
+            raise ProfileError(f"save {save!r} not placed: {said[-600:] or f'exit {r.returncode}'}")
+        log.info("save %s placed: %s", save, said[-300:])
+
+    def _ensure_account(self) -> str:
         """Make the throwaway account on the Firebase Auth emulator before play, so the bot only signs in.
+        Returns its id there ("" when there is none).
 
         Only for an emulator on this machine (`account.emulator_url`, a loopback address). An account that
         already exists is fine. Signing up through the game's own form stays testable by a goal that asks
@@ -384,7 +412,7 @@ class Run:
         """
         acct, url = self.p.account, self.p.account_emulator_url
         if not acct or not url:
-            return
+            return ""
         import urllib.error
         import urllib.request
 
@@ -398,6 +426,7 @@ class Run:
             with urllib.request.urlopen(req, timeout=10) as r:
                 return json.loads(r.read() or b"{}")
 
+        local_id = ""
         creds = {"email": acct["email"], "password": acct["password"], "returnSecureToken": True}
         try:
             try:
@@ -407,7 +436,7 @@ class Run:
                 text = e.read().decode(errors="replace")
                 if "EMAIL_EXISTS" not in text:
                     log.warning("could not create the test account (%s): %s", e.code, text[:300])
-                    return
+                    return ""
                 local_id = call("accounts:signInWithPassword?key=playtest", creds)["localId"]
                 log.info("test account %s already on the auth emulator", acct["email"])
             self.p.account["exists"] = "yes"
@@ -421,6 +450,7 @@ class Run:
                 log.info("test account marked email-verified on the emulator")
         except Exception as e:
             log.warning("auth emulator not usable for the test account: %s", e)
+        return local_id
 
     async def _ensure_orientation(self) -> None:
         if self.p.orientation == "portrait":
@@ -680,12 +710,15 @@ class Run:
             where = f" ({m.url.rsplit('/', 1)[-1]}:{m.line})" if m.url else ""
             if any(rx.search(text + where) for rx in self.p.console_ignore):
                 continue
+            if any(rx.search(text) for rx in self.p.simulator_faults):
+                self.finding("simulator", "info", f"The simulator's doing, not the game's: {text}{where}", turn, img)
+                continue
             sev = "bug" if m.level == "error" else "warning"
             self.finding(f"console_{m.level}", sev, text + where, turn, img)
 
-    async def _clear_site_storage(self) -> None:
+    async def _clear_site_storage(self) -> bool:
         """Start as a first-time visitor: delete the page's IndexedDB databases, local and session
-        storage and cookies (a sign-in, settings), then reload. Never fails the run."""
+        storage and cookies (a sign-in, settings), then reload. Never raises; answers whether it worked."""
         ev = self.inspector.evaluate
         try:
             await ev(
@@ -711,11 +744,16 @@ class Run:
             except Exception:  # noqa: BLE001 - the page going away mid-answer
                 pass
             await asyncio.sleep(5)
+            # The page left behind had its downloads cut off, which Safari logs as "access control" errors. Connecting
+            # again brings the new page's own messages back.
+            self.inspector.console.clear()
             await self.inspector.connect(timeout=60)
+            return True
         except Exception as e:  # noqa: BLE001
             log.warning(
                 "could not clear the site's storage, playing as a returning visitor (%s): %s", type(e).__name__, e
             )
+            return False
 
     async def _recover(self, why: str, turn: int, img) -> None:
         self.recoveries += 1

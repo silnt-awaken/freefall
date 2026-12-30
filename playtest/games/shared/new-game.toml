@@ -44,3 +44,8 @@ minutes = 10
 #
 # It passes when every goal's check is seen becoming true while the bot plays (one already true at the
 # start counts only with `already_ok = true`), and fails when a goal runs out of time.
+#
+# A game with saved progress can start each task from its own: `save = "level-3"` in the task, and here
+#   [account]
+#   save_cmd = ["node", "tools/place-save.mjs", "{save}", "{uid}"]   # run in the game's repo before play
+# {uid} is the test account's id on the auth emulator (account.emulator_url).

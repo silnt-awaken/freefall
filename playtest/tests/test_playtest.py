@@ -340,3 +340,102 @@ def test_clear_is_one_backspace_after_select_all_and_checks_the_field(monkeypatc
     nobody = _Page(focused=False)
     assert "tap the field first" in asyncio.run(fields.clear(nobody.evaluate, nobody))
     assert nobody.keys_sent == 0
+
+
+def _run_with_save(tmp_path, save_cmd, uid="u1", emulator="emulator_url = 'http://127.0.0.1:9099'\n"):
+    from freefall_playtest.runner import Run
+
+    (tmp_path / "g.toml").write_text(
+        f'[game]\nurl = "http://localhost/"\nrepo = "."\n[account]\nemulator = true\n{emulator}{save_cmd}'
+        '[[goals]]\ntext = "play"\n'
+    )
+    (tmp_path / "t.toml").write_text('save = "level-3"\n[[goals]]\ntext = "x"\nuntil = "1"\n')
+    task = profile_mod.load_task(tmp_path / "t.toml")
+    assert task.save == "level-3"
+    run = Run(profile_mod.load(tmp_path / "g.toml"), minutes=1, planner=None, out_root=tmp_path / "runs", task=task)
+    run.running = []
+    run._place_save(task.save, uid)
+
+
+def test_a_task_starts_from_its_own_save(tmp_path):
+    _run_with_save(tmp_path, "save_cmd = ['sh', '-c', 'echo \"$0 $1\" > placed', '{save}', '{uid}']\n")
+    assert (tmp_path / "placed").read_text() == "level-3 u1\n"  # run in the game's own folder
+
+
+def test_a_save_that_cannot_be_placed_stops_the_run_and_says_why(tmp_path):
+    with pytest.raises(profile_mod.ProfileError, match="dist is old"):
+        _run_with_save(tmp_path, "save_cmd = ['sh', '-c', 'echo dist is old >&2; exit 1']\n")
+    with pytest.raises(profile_mod.ProfileError, match="no-such-program"):
+        _run_with_save(tmp_path, "save_cmd = ['no-such-program']\n")
+    with pytest.raises(profile_mod.ProfileError, match="no account.save_cmd"):
+        _run_with_save(tmp_path, "")
+    with pytest.raises(profile_mod.ProfileError, match="not on the auth emulator"):
+        _run_with_save(tmp_path, "save_cmd = ['true']\n", uid="")
+    with pytest.raises(profile_mod.ProfileError, match="emulator_url"):
+        _run_with_save(tmp_path, "save_cmd = ['true']\n", emulator="")
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_clearing_the_page_says_whether_it_worked(tmp_path, monkeypatch, broken):
+    import asyncio
+
+    from freefall_playtest import runner
+
+    class Page:
+        console = ["a download the reload cut off"]
+
+        async def evaluate(self, js):
+            if broken:
+                raise runner.InspectorError("gone")
+            return []
+
+        async def connect(self, timeout):
+            pass
+
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr(runner.asyncio, "sleep", no_wait)
+    run = runner.Run.__new__(runner.Run)
+    run.inspector = Page()
+    assert asyncio.run(run._clear_site_storage()) is not broken
+    assert broken or not run.inspector.console
+
+
+def test_a_console_finding_keeps_every_argument():
+    from freefall_playtest.inspector import console_text
+
+    said = console_text(
+        {
+            "text": "music failed to load",
+            "parameters": [
+                {"type": "string", "value": "music failed to load"},
+                {"type": "string", "value": "theme.mp3"},
+                {"type": "number", "value": 3},
+                {"type": "object", "subtype": "null", "value": None},
+                {"type": "object", "subtype": "error", "description": "TypeError: no"},
+                {"type": "object", "description": "Object", "preview": {"properties": [{"name": "a", "value": "1"}]}},
+            ],
+        }
+    )
+    assert said == "music failed to load theme.mp3 3 null TypeError: no {a: 1}"
+    assert console_text({"text": "plain"}) == "plain"
+
+
+def test_a_simulator_fault_is_not_the_games_bug(tmp_path):
+    from freefall_playtest.inspector import ConsoleMessage
+    from freefall_playtest.runner import Run
+
+    (tmp_path / "g.toml").write_text(
+        '[game]\nurl = "http://localhost/"\n[oracles]\nsimulator_faults = ["audio device"]\n[[goals]]\ntext = "play"\n'
+    )
+    run = Run(profile_mod.load(tmp_path / "g.toml"), minutes=1, planner=None, out_root=tmp_path / "runs")
+    run.running = []
+
+    class Page:
+        def drain_console(self):
+            return [ConsoleMessage("error", t, "", 0, 0.0) for t in ("the audio device failed", "x is undefined")]
+
+    run.inspector = Page()
+    run._oracles(1, None)
+    assert [(f.kind, f.severity) for f in run.findings] == [("simulator", "info"), ("console_error", "bug")]
