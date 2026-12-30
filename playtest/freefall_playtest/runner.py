@@ -115,7 +115,7 @@ you are doing and why>`; it is shown to the people watching. Coordinates are scr
   drag X1 Y1 X2 Y2 [MS]     drag a finger (joystick, aiming, camera); MS is how long the drag takes
   type "text"               type into the focused field (tap the field first)
   clear                     empty the focused text field, wherever its cursor is (tap it first)
-  press return              keys: return, backspace, escape, tab, space, up, down, left, right
+  press return              a key of the phone's keyboard: return, backspace, space (it has no escape, tab or arrows)
   wait MS                   let the game run (at most 10000)
   note "BUG: ..."           report a bug: what you did, what you expected, what happened
   note "UX: ..."            report something confusing or hard to use (not broken)
@@ -176,6 +176,11 @@ PHONE_VERBS = frozenset(
 )
 
 
+# Keys no phone has. The simulator would send them, and a game made for computers too would act on them: Escape
+# shut a window and the next one opened the settings, over and over, which no player on a phone can do.
+NOT_ON_A_PHONE = frozenset({"escape", "esc", "tab", "up", "down", "left", "right"})
+
+
 class PhoneLines(LineParser):
     """Freefall's own line parser, so thinking blocks, code fences and list marks are read just as the
     brain reads them, with the two lines a finger has and a mouse does not: `longpress X Y MS`, and a
@@ -211,6 +216,27 @@ def extract_reason(text: str) -> str:
     return ""
 
 
+_NEXT_COMMAND = re.compile(rf"\s*(?:{'|'.join(sorted(PHONE_VERBS))})\b", re.I)
+
+
+def _one_per_line(text: str) -> str:
+    """`click 1 2; wait 300` as two lines: the turns so far are told to the bot that way, so it sometimes answers
+    that way, and the whole turn was refused. A `;` inside quotes is part of what is typed or noted."""
+    out = []
+    for line in text.split("\n"):
+        if ";" in line and _NEXT_COMMAND.match(line):
+            quoted, start = False, 0
+            for i, ch in enumerate(line):
+                if ch == '"' and line[i - 1 : i] != "\\":
+                    quoted = not quoted
+                elif ch == ";" and not quoted and _NEXT_COMMAND.match(line, i + 1):
+                    out.append(line[start:i].rstrip())
+                    start = i + 1
+            line = line[start:].lstrip() if start else line
+        out.append(line)
+    return "\n".join(out)
+
+
 def parse_reply(text: str, w: int, h: int, cut: bool = False) -> tuple[list[Command], list[str]]:
     """The commands of one reply (at most 6) and the lines refused, with why. `cut`: the reply stopped
     at the token limit, so an unfinished last line is not run: `click 640 300` cut to `click 640 3` is
@@ -218,13 +244,15 @@ def parse_reply(text: str, w: int, h: int, cut: bool = False) -> tuple[list[Comm
     cmds: list[Command] = []
     rejected: list[str] = []
     parser = PhoneLines(width=w, height=h)
-    parsed = parser.feed(text)
+    parsed = parser.feed(_one_per_line(text))
     if cut and parser.buffer.strip():
         rejected.append(f"{parser.buffer.strip()[:80]} (the reply was cut off here: keep replies shorter)")
         parser.buffer = ""
     for p in parsed + parser.flush():
         if isinstance(p, Rejected):
             rejected.append(f"{p.raw} ({p.reason})")
+        elif p.verb == "press" and p.raw.split()[-1].lower() in NOT_ON_A_PHONE:
+            rejected.append(f"{p.raw} (a phone has no such key: use what is on the screen)")
         elif p.verb in PHONE_VERBS:
             cmds.append(p)
         else:
@@ -266,6 +294,7 @@ class Run:
         self.turns: list[TurnRecord] = []
         self.history: list[str] = []
         self.goal_i = 0
+        self.time_up = False  # the loop played its whole time
         self.goal_started = time.monotonic()
         self.goals_done: list[dict] = []
         self.seen_details: set[str] = set()
@@ -517,6 +546,21 @@ class Run:
         except InspectorError as e:
             log.info("goal check failed: %s", e)
         return None
+
+    async def _settle_goal(self, turn: int, frame: Frame | None, state: dict | None, img) -> None:
+        """Move on from the goal in hand if it is reached or its time is up."""
+        since = self.goal_started
+        how = await self._goal_reached()
+        if how:
+            self._advance_goal(how, turn, img)
+        elif time.monotonic() - self.goal_started > self.goal.minutes * 60:
+            self._advance_goal(f"gave up after {self.goal.minutes:.0f} min", turn, img, passed=False)
+        else:
+            await self._judge_claims(turn, frame, state, img)
+        if self.goal_started != since and not self.finished:
+            # The new goal's check is looked at before the bot acts on it. Left to the next turn, a goal done
+            # at once was "already true at its start", and could never pass.
+            await self._goal_reached()
 
     def _advance_goal(self, how: str, turn: int, img=None, passed: bool = True) -> None:
         g = self.goal
@@ -806,15 +850,10 @@ class Run:
                 await self.marks.ensure(pw, ph)
                 frame = Frame(jpeg=jpeg, width=w, height=hgt, t=time.monotonic() - start, seq=turn)
 
-                how = await self._goal_reached()
-                if how:
-                    self._advance_goal(how, turn, img)
-                elif time.monotonic() - self.goal_started > self.goal.minutes * 60:
-                    self._advance_goal(f"gave up after {self.goal.minutes:.0f} min", turn, img, passed=False)
-                else:
-                    await self._judge_claims(turn, frame, state, img)
+                await self._settle_goal(turn, frame, state, img)
                 if self.finished:
                     break
+                rec.goal = self.goal_i
                 if self.judge.on:
                     self.verdicts = await self.judge.turn(self.goal.text, self.history, frame, state)
                     rec.judge = {
@@ -917,6 +956,7 @@ class Run:
             finally:
                 self.turns.append(rec)
                 self._write("turns.jsonl", rec.__dict__)
+        self.time_up = not self.finished
 
     def summary(self) -> dict:
         plan = [t.plan_total_s for t in self.turns if t.plan_total_s]
@@ -963,7 +1003,10 @@ class Run:
             await asyncio.to_thread(self.rec.stop)
         if self.mode == "verify" and self.verdict is None:
             g = self.goal.text if self.goals else "?"
-            self._finish("fail", f"time ran out ({self.minutes:.0f} min) on goal {self.goal_i + 1}: {g}")
+            if self.time_up:
+                self._finish("fail", f"time ran out ({self.minutes:.0f} min) on goal {self.goal_i + 1}: {g}")
+            else:  # Ctrl+C, a kill, or setup breaking: that says nothing about the game
+                self._finish("error", f"the run was stopped before its time was up, on goal {self.goal_i + 1}: {g}")
         self.event("end")
         s = self.summary()
         (self.dir / "summary.json").write_text(json.dumps(s, indent=2))

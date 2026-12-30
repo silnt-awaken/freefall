@@ -439,3 +439,78 @@ def test_a_simulator_fault_is_not_the_games_bug(tmp_path):
     run.inspector = Page()
     run._oracles(1, None)
     assert [(f.kind, f.severity) for f in run.findings] == [("simulator", "info"), ("console_error", "bug")]
+
+
+@pytest.mark.parametrize("done_before", [False, True])
+def test_a_goal_done_in_its_first_turn_counts_and_one_done_before_it_does_not(tmp_path, done_before):
+    import asyncio
+
+    from freefall_playtest.runner import Run
+
+    (tmp_path / "g.toml").write_text('[game]\nurl = "http://localhost/"\n[[goals]]\ntext = "play"\n')
+    (tmp_path / "t.toml").write_text(
+        '[[goals]]\ntext = "in"\nuntil = "a"\nalready_ok = true\n[[goals]]\ntext = "open it"\nuntil = "b"\n'
+    )
+    task = profile_mod.load_task(tmp_path / "t.toml")
+    run = Run(profile_mod.load(tmp_path / "g.toml"), minutes=1, planner=None, out_root=tmp_path / "runs", task=task)
+    game = {"a": True, "b": done_before}
+
+    class Page:
+        async def evaluate(self, js):
+            return game[js[3:-1]]
+
+    run.inspector = Page()
+    asyncio.run(run._settle_goal(1, None, None, None))
+    assert run.goal.text == "open it"
+    game["b"] = True  # the bot does it in the very turn the goal began
+    asyncio.run(run._settle_goal(2, None, None, None))
+    assert run.verdict == (None if done_before else "pass")
+
+
+def test_commands_joined_on_one_line_are_all_read():
+    from freefall_playtest.runner import parse_reply
+
+    cmds, refused = parse_reply('# why: attack; then wait\nclick 94 52; wait 600; note "UX: a; wait 5"; click 1 2', 1280, 600)
+    assert [c.raw for c in cmds] == ["click 94 52", "wait 600", 'note "UX: a; wait 5"', "click 1 2"] and not refused
+    # Cut short, the unfinished last one is still not run.
+    cmds, refused = parse_reply("click 94 52; click 640 3", 1280, 600, cut=True)
+    assert [c.raw for c in cmds] == ["click 94 52"] and len(refused) == 1
+
+
+@pytest.mark.parametrize("time_up", [False, True])
+def test_a_run_that_was_stopped_is_not_the_game_failing(tmp_path, time_up, monkeypatch):
+    import asyncio
+
+    from freefall_playtest import replay, runner
+
+    (tmp_path / "g.toml").write_text('[game]\nurl = "http://localhost/"\n[[goals]]\ntext = "play"\n')
+    (tmp_path / "t.toml").write_text('[[goals]]\ntext = "x"\nuntil = "1"\n')
+    task = profile_mod.load_task(tmp_path / "t.toml")
+    # No minutes: the loop is over at once, its time up. Never looped: it was stopped.
+    run = runner.Run(profile_mod.load(tmp_path / "g.toml"), minutes=0, planner=None, out_root=tmp_path / "runs", task=task)
+
+    class Page:
+        reloads = 0
+
+        def stop(self):
+            pass
+
+    run.inspector, run.rec, run.running = Page(), None, []
+    monkeypatch.setattr(replay, "write_replay", lambda *a, **k: "")
+    monkeypatch.setattr(runner, "upload_if_configured", lambda *a: None)
+
+    async def play():
+        if time_up:
+            await run.loop()
+        await run.close()
+
+    asyncio.run(play())
+    assert run.verdict == ("fail" if time_up else "error")
+
+
+def test_keys_a_phone_does_not_have_are_refused():
+    from freefall_playtest.runner import parse_reply
+
+    cmds, refused = parse_reply("press return\npress escape\npress Tab\npress space", 1280, 600)
+    assert [c.raw for c in cmds] == ["press return", "press space"]
+    assert len(refused) == 2 and all("no such key" in r for r in refused)
